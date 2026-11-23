@@ -365,14 +365,35 @@ func collectSchemaPackages(typ reflect.Type, seen map[reflect.Type]bool, package
 		packages[typ.PkgPath()] = true
 	}
 
-	for field := range typ.Fields() {
-		jsonName, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-		schemaName, _, _ := strings.Cut(field.Tag.Get("jsonschema"), ",")
+	structLayout := layout.Of(typ)
 
-		if field.IsExported() && jsonName != "-" && schemaName != "-" {
-			collectSchemaPackages(field.Type, seen, packages)
+	for _, field := range structLayout.Fields {
+		if schemaFieldExcluded(field.Member.Field) {
+			continue
 		}
+
+		if field.Owner.PkgPath() != "" {
+			packages[field.Owner.PkgPath()] = true
+		}
+
+		collectSchemaPackages(field.Member.Field.Type, seen, packages)
 	}
+
+	if rest := structLayout.Rest; rest != nil {
+		if rest.Owner.PkgPath() != "" {
+			packages[rest.Owner.PkgPath()] = true
+		}
+
+		collectSchemaPackages(rest.Member.Field.Type, seen, packages)
+	}
+}
+
+// schemaFieldExcluded reports whether a field's schema tag leaves it out. The
+// configuration tags are already honored by the layout.
+func schemaFieldExcluded(field reflect.StructField) bool {
+	schemaName, _, _ := strings.Cut(field.Tag.Get("jsonschema"), ",")
+
+	return schemaName == "-"
 }
 
 func schemaPackageDirectory(

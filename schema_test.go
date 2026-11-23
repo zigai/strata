@@ -172,9 +172,12 @@ func TestSchemaIgnoredFieldsDoNotRequireCommentSources(t *testing.T) {
 	t.Parallel()
 
 	type config struct {
-		Port       int
-		JSONHidden *http.Server `json:"-"`
-		Hidden     *http.Server `         jsonschema:"-"`
+		Port         int
+		JSONHidden   *http.Server `json:"-"`
+		Hidden       *http.Server `         jsonschema:"-"`
+		StrataHidden *http.Server `strata:"-"`
+		TOMLHidden   *http.Server `toml:"-"`
+		YAMLHidden   *http.Server `yaml:"-"`
 	}
 
 	data, err := strata.Schema[config]()
