@@ -308,6 +308,36 @@ func TestUrfaveFlagKinds(t *testing.T) {
 	}
 }
 
+func TestUrfaveLoadsForNestedUserHelpCommand(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("port = 9000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg bridgetest.Config
+
+	b := strataurfave.Bind(&cfg, strata.WithPath(path), strata.WithFormats("toml"))
+	root := &cli.Command{
+		Name:   bridgetest.AppName,
+		Before: b.Before,
+		Commands: []*cli.Command{{
+			Name:     "docs",
+			Commands: []*cli.Command{{Name: "help", Action: noop}},
+		}},
+	}
+
+	if err := root.Run(
+		context.Background(),
+		[]string{bridgetest.AppName, "docs", "help"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.Port != 9000 {
+		t.Errorf("docs help ran with port %d, want 9000 from the config file", cfg.Port)
+	}
+}
+
 func TestUrfaveShellCompletionSkipsLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte("port = abc\n"), 0o600); err != nil {

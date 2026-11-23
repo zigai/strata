@@ -157,7 +157,7 @@ func isBuiltIn(cmd *cli.Command) bool {
 		lineage := current.Lineage()
 
 		switch {
-		case current.Name == "help" && len(lineage) > 1:
+		case current.Name == "help" && len(lineage) == 2:
 			return true
 		case current.Name == "completion" && len(lineage) == 2:
 			return true
