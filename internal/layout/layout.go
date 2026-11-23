@@ -307,6 +307,14 @@ func collect(
 
 func memberError(owner reflect.Type, member Member) error {
 	switch {
+	case pointerDepth(member.Field.Type) > 1 && IsNestedStructType(member.Field.Type):
+		return fmt.Errorf(
+			"%w: %s.%s: a nested struct field may be a struct or one pointer to a struct, not %s",
+			ErrInvalid,
+			owner,
+			member.Field.Name,
+			member.Field.Type,
+		)
 	case member.Promoted && EncodesItself(deref(member.Field.Type)):
 		return fmt.Errorf(
 			"%w: %s.%s: an inline struct must not marshal itself",
@@ -437,4 +445,14 @@ func deref(typ reflect.Type) reflect.Type {
 	}
 
 	return typ
+}
+
+func pointerDepth(typ reflect.Type) int {
+	depth := 0
+	for typ.Kind() == reflect.Pointer {
+		depth++
+		typ = typ.Elem()
+	}
+
+	return depth
 }

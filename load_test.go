@@ -1012,12 +1012,17 @@ func TestInvalidLayoutsAreRejected(t *testing.T) {
 		At time.Time `strata:",inline"`
 	}
 
+	type doublePointer struct {
+		Inner **invalidLayoutLeft `strata:"inner"`
+	}
+
 	for name, load := range map[string]func() error{
 		"two inline maps":       func() error { _, err := strata.Load[twoInlineMaps](); return err },
 		"inline scalar":         func() error { _, err := strata.Load[inlineScalar](); return err },
 		"inline map int keys":   func() error { _, err := strata.Load[inlineIntKeys](); return err },
 		"same depth duplicates": func() error { _, err := strata.Load[sameDepthKeys](); return err },
 		"inline self encoder":   func() error { _, err := strata.Load[inlineSelfEncoder](); return err },
+		"double pointer":        func() error { _, err := strata.Load[doublePointer](); return err },
 		"schema":                func() error { _, err := strata.Schema[sameDepthKeys](); return err },
 		"save": func() error {
 			return strata.Save(filepath.Join(t.TempDir(), "c.json"), twoInlineMaps{})
