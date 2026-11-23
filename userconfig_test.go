@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/zigai/strata"
+	"github.com/zigai/strata/codec"
 )
 
 func TestEditPathUsesLoadingOptions(t *testing.T) {
@@ -74,5 +75,39 @@ func TestEditPathUsesLoadingOptions(t *testing.T) {
 	); err == nil || !strings.Contains(err.Error(), "standard input cannot be edited") ||
 		errors.Is(err, strata.ErrNoFormats) {
 		t.Fatalf("stdin edit path error = %v", err)
+	}
+}
+
+func TestEditPathRejectsFormatsWritersCannotUse(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
+
+	opts := []strata.Option{
+		strata.WithAppName("sample"),
+		strata.WithFormats("custom"),
+		strata.WithCodec("custom", codec.NewTOML()),
+	}
+
+	_, err := strata.EditPath(opts...)
+	if !errors.Is(err, strata.ErrUnsupportedFormat) || !strings.Contains(err.Error(), ".custom") {
+		t.Fatalf("custom codec edit path error = %v, want ErrUnsupportedFormat for .custom", err)
+	}
+
+	appDir := filepath.Join(base, "sample")
+	if err := os.MkdirAll(appDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(
+		filepath.Join(appDir, "config.custom"),
+		[]byte("port = 1\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := strata.Load[struct{ Port int }](opts...); err != nil {
+		t.Fatalf("Load through the custom codec: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zigai/strata"
+	"github.com/zigai/strata/codec"
 )
 
 const AppName = "app"
@@ -73,6 +74,7 @@ func Run(t *testing.T, bridge Bridge) {
 		{"UserCommandsNamedLikeEditsLoad", userCommandsNamedLikeEditsLoad},
 		{"DefaultAppNameMatchesEditPath", defaultAppNameMatchesEditPath},
 		{"EditPathUsesExplicitLoadingPath", editPathUsesExplicitLoadingPath},
+		{"CustomCodecFormatsRejectEdits", customCodecFormatsRejectEdits},
 		{"SecretKeyCannotBeAFlag", secretKeyCannotBeAFlag},
 		{"FlagValueMustFitTheField", flagValueMustFitTheField},
 		{"ShowListsKeysInOrderAndWarns", showListsKeysInOrderAndWarns},
@@ -297,6 +299,30 @@ func editPathUsesExplicitLoadingPath(t *testing.T, bridge Bridge) {
 	got, err := app.EditPath()
 	if err != nil || got != path {
 		t.Fatalf("edit path = %q, %v, want %q", got, err, path)
+	}
+}
+
+// A custom codec loads its files but names no format the edit commands can
+// write, so every edit target must be reported as unsupported.
+func customCodecFormatsRejectEdits(t *testing.T, bridge Bridge) {
+	var cfg Config
+
+	app := bridge(t, &cfg, App{
+		Options: []strata.Option{
+			strata.WithFormats("custom"),
+			strata.WithCodec("custom", codec.NewTOML()),
+		},
+		Commands: map[string][]Flag{"serve": nil},
+	})
+
+	for _, args := range [][]string{
+		{"config", "path"},
+		{"config", "init"},
+		{"config", "set", "port", "9000"},
+	} {
+		if _, err := app.Run(args...); !errors.Is(err, strata.ErrUnsupportedFormat) {
+			t.Fatalf("%v error = %v, want ErrUnsupportedFormat", args, err)
+		}
 	}
 }
 
