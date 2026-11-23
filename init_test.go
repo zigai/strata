@@ -31,6 +31,16 @@ func (c *plainDurationConfig) SetDefaults() {
 	c.Nested.Timeout = 45 * time.Second
 }
 
+type inlineMapDurationConfig struct {
+	Timeout time.Duration
+	Extra   map[string]int `strata:",inline"`
+}
+
+func (c *inlineMapDurationConfig) SetDefaults() {
+	c.Timeout = 30 * time.Second
+	c.Extra = map[string]int{"alpha": 1}
+}
+
 func TestInitDirectives(t *testing.T) {
 	t.Parallel()
 
@@ -575,6 +585,35 @@ func TestTOMLInitWritesPlainDurationsAsStrings(t *testing.T) {
 	}
 
 	if cfg.Timeout != 30*time.Second || cfg.Nested.Timeout != 45*time.Second {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
+func TestTOMLInitWritesDurationsAsStringsBesideAnInlineMap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := strata.Init[inlineMapDurationConfig](path); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(string(data), "30s") || strings.Contains(string(data), "30000000000") {
+		t.Fatalf("template = %s", data)
+	}
+
+	cfg, err := strata.Load[inlineMapDurationConfig](
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithStrict(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.Timeout != 30*time.Second || cfg.Extra["alpha"] != 1 {
 		t.Fatalf("config = %+v", cfg)
 	}
 }

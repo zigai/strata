@@ -433,6 +433,10 @@ func convertRecursiveKeyed(
 		return src, nil
 	}
 
+	if mode.StringifyDurations && src.Type() == reflect.TypeFor[time.Duration]() {
+		return reflect.ValueOf(time.Duration(src.Int()).String()), nil
+	}
+
 	if src.Kind() == reflect.Interface {
 		return convertRecursiveInterface(src, mode, active)
 	}
@@ -583,6 +587,10 @@ func convertTOMLTable(
 	active map[keyedVisit]bool,
 ) (reflect.Value, error) {
 	structLayout := layout.Of(src.Type())
+
+	// The table holds untyped values, so a field's Go type no longer says it is
+	// a duration. TOML writes durations as strings, and its decoder requires one.
+	mode.StringifyDurations = true
 
 	table, err := tomlTableFields(src, structLayout, mode, active)
 	if err != nil {
