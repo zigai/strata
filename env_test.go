@@ -526,3 +526,60 @@ func TestDerivedEnvironmentNameBindsTheExactlySpelledKey(t *testing.T) {
 		)
 	}
 }
+
+type unexportedEnvBase struct {
+	Area string `strata:"area" toml:"area" yaml:"area" json:"area"`
+}
+
+type unexportedEmbedEnvConfig struct {
+	unexportedEnvBase
+	Port int `strata:"port" toml:"port" yaml:"port" json:"port"`
+}
+
+func TestEnvBindsFieldsPromotedFromAnUnexportedEmbed(t *testing.T) {
+	want := []strata.EnvVar{
+		{Key: "area", Name: "APP_AREA", Names: []string{"APP_AREA"}},
+		{Key: "port", Name: "APP_PORT", Names: []string{"APP_PORT"}},
+	}
+
+	if vars := strata.EnvVars[unexportedEmbedEnvConfig]("APP"); !reflect.DeepEqual(vars, want) {
+		t.Fatalf("EnvVars = %+v, want %+v", vars, want)
+	}
+
+	t.Setenv("APP_AREA", "from-env")
+
+	cfg, meta, err := strata.LoadWithMetadata[unexportedEmbedEnvConfig](
+		strata.WithEnvPrefix("APP"),
+		strata.WithoutFileDiscovery(),
+	)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.Area != "from-env" {
+		t.Errorf("Area = %q, want from-env", cfg.Area)
+	}
+
+	if origin, found := meta.Where("area"); !found || origin.Source != strata.SourceEnv ||
+		origin.Path != "APP_AREA" {
+		t.Errorf("Where(area) = %+v, %t; want APP_AREA from env", origin, found)
+	}
+}
+
+func TestEnvLeavesANilUnexportedEmbeddedPointerUnbound(t *testing.T) {
+	type config struct {
+		*unexportedEnvBase
+		Port int `strata:"port"`
+	}
+
+	t.Setenv("APP_AREA", "from-env")
+
+	cfg, err := strata.Load[config](strata.WithEnvPrefix("APP"), strata.WithoutFileDiscovery())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.unexportedEnvBase != nil {
+		t.Fatalf("embedded pointer = %+v, want nil", cfg.unexportedEnvBase)
+	}
+}

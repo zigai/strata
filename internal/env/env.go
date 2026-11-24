@@ -200,7 +200,7 @@ func walkMember(
 	visit func(sf reflect.StructField, key jsontext.Pointer, secret bool),
 ) {
 	sf := member.Field
-	if !sf.IsExported() || member.Rest {
+	if member.Rest || !sf.IsExported() && !member.Promoted {
 		return
 	}
 
@@ -274,18 +274,24 @@ func bindEnvStruct(
 	defer func() { activeTypes = activeTypes[:len(activeTypes)-1] }()
 
 	for _, member := range layout.MembersOf(typ) {
-		if !member.Field.IsExported() || member.Rest {
+		if member.Rest || !member.Field.IsExported() && !member.Promoted {
 			continue
 		}
 
 		fieldSecret := inheritedSecret || member.Secret
-		field := val.FieldByIndex(member.Field.Index)
 
-		var err error
+		field, err := val.FieldByIndexErr(member.Field.Index)
+		if err != nil {
+			// A nil pointer on the way, such as an unexported embedded pointer
+			// that this package cannot allocate.
+			continue
+		}
+
+		var bindErr error
 
 		switch {
 		case member.Promoted:
-			err = bindStruct(
+			bindErr = bindStruct(
 				field,
 				names,
 				at.promoted(member),
@@ -297,7 +303,7 @@ func bindEnvStruct(
 			)
 		case !at.owns(member):
 		case layout.IsNestedStructType(field.Type()):
-			err = bindStruct(
+			bindErr = bindStruct(
 				field,
 				names,
 				at.nested(member.Key, field.Type()),
@@ -308,7 +314,7 @@ func bindEnvStruct(
 				activePtrs,
 			)
 		default:
-			err = bindLeafField(
+			bindErr = bindLeafField(
 				field,
 				member.Field,
 				names,
@@ -319,8 +325,8 @@ func bindEnvStruct(
 			)
 		}
 
-		if err != nil {
-			return err
+		if bindErr != nil {
+			return bindErr
 		}
 	}
 
@@ -422,7 +428,7 @@ func bindPointerStructField(
 		return err
 	}
 
-	if boundCount > 0 {
+	if boundCount > 0 && field.CanSet() {
 		field.Set(tmp)
 	}
 
