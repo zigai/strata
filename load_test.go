@@ -983,6 +983,29 @@ func TestSetDefaultsSkipsNilUnexportedEmbeddedPointer(t *testing.T) {
 	}
 }
 
+type ExcludedEmbeddedDefaults struct {
+	Value int `strata:"value"`
+}
+
+type outerWithExcludedEmbed struct {
+	*ExcludedEmbeddedDefaults `strata:"-"`
+
+	Host string `strata:"host"`
+}
+
+func TestLoadLeavesExcludedEmbeddedPointerNil(t *testing.T) {
+	t.Parallel()
+
+	got, err := strata.Load[outerWithExcludedEmbed]()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if got.ExcludedEmbeddedDefaults != nil {
+		t.Fatalf("excluded embedded pointer = %+v, want it left nil", got.ExcludedEmbeddedDefaults)
+	}
+}
+
 type invalidLayoutLeft struct{ Port int }
 
 type invalidLayoutRight struct{ Port int }

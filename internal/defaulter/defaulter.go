@@ -222,6 +222,12 @@ func ensureEmbeddedPointersVisited(val reflect.Value, visited map[reflect.Type]b
 
 		if sf.Anonymous && field.CanSet() && field.Kind() == reflect.Pointer &&
 			field.Type().Elem().Kind() == reflect.Struct {
+			// An excluded embedded struct contributes no keys, so allocating it
+			// would change the loaded value for no configuration purpose.
+			if layout.FieldKey(sf) == "-" && !layout.IsInline(sf) {
+				continue
+			}
+
 			elemType := field.Type().Elem()
 			if visited[elemType] {
 				continue
