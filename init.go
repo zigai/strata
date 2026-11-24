@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"reflect"
 
 	"github.com/zigai/strata/codec"
 	"github.com/zigai/strata/internal/atomicfile"
 	"github.com/zigai/strata/internal/defaulter"
+	"github.com/zigai/strata/internal/layout"
 )
 
 const jsonSchemaProperty = "$schema"
@@ -68,6 +70,10 @@ func WithLoadOptions(opts ...Option) InitOption {
 // writer lock as [SetAll]; a failure does not leave a partial template.
 // Per-load codecs registered with [WithCodec] do not take part in writing.
 func Init[T any](targetPath string, opts ...InitOption) (err error) {
+	if err := layout.Validate(reflect.TypeFor[T]()); err != nil {
+		return fmt.Errorf("write template file: %w", err)
+	}
+
 	options := &initOptions{
 		schemaURL: "",
 		overwrite: false,

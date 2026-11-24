@@ -1008,6 +1008,12 @@ func TestLoadLeavesExcludedEmbeddedPointerNil(t *testing.T) {
 
 type invalidLayoutLeft struct{ Port int }
 
+func (l *invalidLayoutLeft) SetDefaults() {
+	if l.Port == 0 {
+		l.Port = 8080
+	}
+}
+
 type invalidLayoutRight struct{ Port int }
 
 func TestInvalidLayoutsAreRejected(t *testing.T) {
@@ -1039,6 +1045,10 @@ func TestInvalidLayoutsAreRejected(t *testing.T) {
 		Inner **invalidLayoutLeft `strata:"inner"`
 	}
 
+	type inlineDoublePointer struct {
+		Inner **invalidLayoutLeft `strata:",inline"`
+	}
+
 	for name, load := range map[string]func() error{
 		"two inline maps":       func() error { _, err := strata.Load[twoInlineMaps](); return err },
 		"inline scalar":         func() error { _, err := strata.Load[inlineScalar](); return err },
@@ -1046,7 +1056,10 @@ func TestInvalidLayoutsAreRejected(t *testing.T) {
 		"same depth duplicates": func() error { _, err := strata.Load[sameDepthKeys](); return err },
 		"inline self encoder":   func() error { _, err := strata.Load[inlineSelfEncoder](); return err },
 		"double pointer":        func() error { _, err := strata.Load[doublePointer](); return err },
-		"schema":                func() error { _, err := strata.Schema[sameDepthKeys](); return err },
+		"init": func() error {
+			return strata.Init[inlineDoublePointer](filepath.Join(t.TempDir(), "c.toml"))
+		},
+		"schema": func() error { _, err := strata.Schema[sameDepthKeys](); return err },
 		"save": func() error {
 			return strata.Save(filepath.Join(t.TempDir(), "c.json"), twoInlineMaps{})
 		},
