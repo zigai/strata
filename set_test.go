@@ -1414,6 +1414,37 @@ func TestSetKeepsStringFieldsAsStrings(t *testing.T) {
 	}
 }
 
+func TestSetAcceptsAnotherNamedStringType(t *testing.T) {
+	t.Parallel()
+
+	type namedMode string
+	type otherMode string
+
+	type config struct {
+		Mode  namedMode
+		Label string
+	}
+
+	path := writeFile(t, "config.toml", "mode = 'old'\nlabel = 'old'\n")
+
+	if err := strata.Set[config](path, "mode", otherMode("fast")); err != nil {
+		t.Fatalf("Set named field: %v", err)
+	}
+
+	if err := strata.Set[config](path, "label", otherMode("plain")); err != nil {
+		t.Fatalf("Set string field: %v", err)
+	}
+
+	got, err := strata.Load[config](strata.WithPath(path), strata.WithFormats("toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.Mode != "fast" || got.Label != "plain" {
+		t.Fatalf("config = %+v, want mode fast and label plain", got)
+	}
+}
+
 func decodeGeneric(t *testing.T, path string) map[string]any {
 	t.Helper()
 

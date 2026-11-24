@@ -338,7 +338,9 @@ func typedEditValue(typ reflect.Type, value any) (any, error) {
 
 func typedEditStringValue(typ reflect.Type, value any) (any, error) {
 	v := reflect.ValueOf(value)
-	if v.IsValid() && v.Type().AssignableTo(typ) {
+	// A named string type carries the same text as string but is not
+	// assignable to another string type, so accept any string-kind value.
+	if v.IsValid() && v.Kind() == reflect.String {
 		return typedEditString(typ, v.String())
 	}
 
