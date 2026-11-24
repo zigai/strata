@@ -812,6 +812,7 @@ func TestLiteralRedactedTextIsNotSecret(t *testing.T) {
 			meta.Record(
 				strata.Origin{Key: "tag", Source: "custom", RawValue: "real-value"},
 			)
+
 			return nil
 		}),
 	)

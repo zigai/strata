@@ -89,6 +89,10 @@ func (mode mirrorMode) needsValuesFor(typ reflect.Type) bool {
 }
 
 func (mode mirrorMode) preservesValue(value reflect.Value) bool {
+	if mode.StringifyDurations && value.Type() == reflect.TypeFor[time.Duration]() {
+		return true
+	}
+
 	if describesItself(value.Type()) {
 		return !mode.OmitSecrets || !defaulter.ContainsSecrets(value)
 	}
@@ -431,10 +435,6 @@ func convertRecursiveKeyed(
 ) (reflect.Value, error) {
 	if mode.OmitSecrets && layout.IsSecretType(src.Type()) {
 		return src, nil
-	}
-
-	if mode.StringifyDurations && src.Type() == reflect.TypeFor[time.Duration]() {
-		return reflect.ValueOf(time.Duration(src.Int()).String()), nil
 	}
 
 	if src.Kind() == reflect.Interface {

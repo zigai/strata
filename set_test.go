@@ -1418,6 +1418,7 @@ func TestSetAcceptsAnotherNamedStringType(t *testing.T) {
 	t.Parallel()
 
 	type namedMode string
+
 	type otherMode string
 
 	type config struct {

@@ -367,7 +367,19 @@ func collectSchemaPackages(typ reflect.Type, seen map[reflect.Type]bool, package
 
 	structLayout := layout.Of(typ)
 
-	for _, field := range structLayout.Fields {
+	collectSchemaFieldPackages(structLayout.Fields, seen, packages)
+
+	if rest := structLayout.Rest; rest != nil {
+		collectSchemaFieldPackages([]layout.Field{*rest}, seen, packages)
+	}
+}
+
+func collectSchemaFieldPackages(
+	fields []layout.Field,
+	seen map[reflect.Type]bool,
+	packages map[string]bool,
+) {
+	for _, field := range fields {
 		if schemaFieldExcluded(field.Member.Field) {
 			continue
 		}
@@ -377,14 +389,6 @@ func collectSchemaPackages(typ reflect.Type, seen map[reflect.Type]bool, package
 		}
 
 		collectSchemaPackages(field.Member.Field.Type, seen, packages)
-	}
-
-	if rest := structLayout.Rest; rest != nil {
-		if rest.Owner.PkgPath() != "" {
-			packages[rest.Owner.PkgPath()] = true
-		}
-
-		collectSchemaPackages(rest.Member.Field.Type, seen, packages)
 	}
 }
 

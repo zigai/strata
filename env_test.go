@@ -533,6 +533,7 @@ type unexportedEnvBase struct {
 
 type unexportedEmbedEnvConfig struct {
 	unexportedEnvBase
+
 	Port int `strata:"port" toml:"port" yaml:"port" json:"port"`
 }
 
@@ -569,6 +570,7 @@ func TestEnvBindsFieldsPromotedFromAnUnexportedEmbed(t *testing.T) {
 func TestEnvLeavesANilUnexportedEmbeddedPointerUnbound(t *testing.T) {
 	type config struct {
 		*unexportedEnvBase
+
 		Port int `strata:"port"`
 	}
 

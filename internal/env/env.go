@@ -278,59 +278,87 @@ func bindEnvStruct(
 			continue
 		}
 
-		fieldSecret := inheritedSecret || member.Secret
-
-		field, err := val.FieldByIndexErr(member.Field.Index)
-		if err != nil {
-			// A nil pointer on the way, such as an unexported embedded pointer
-			// that this package cannot allocate.
-			continue
-		}
-
-		var bindErr error
-
-		switch {
-		case member.Promoted:
-			bindErr = bindStruct(
-				field,
-				names,
-				at.promoted(member),
-				lookup,
-				onBind,
-				fieldSecret,
-				activeTypes,
-				activePtrs,
-			)
-		case !at.owns(member):
-		case layout.IsNestedStructType(field.Type()):
-			bindErr = bindStruct(
-				field,
-				names,
-				at.nested(member.Key, field.Type()),
-				lookup,
-				onBind,
-				fieldSecret,
-				activeTypes,
-				activePtrs,
-			)
-		default:
-			bindErr = bindLeafField(
-				field,
-				member.Field,
-				names,
-				at.key.AppendToken(member.Key),
-				lookup,
-				onBind,
-				fieldSecret,
-			)
-		}
-
-		if bindErr != nil {
-			return bindErr
+		if err := bindMember(
+			val,
+			member,
+			names,
+			at,
+			lookup,
+			onBind,
+			inheritedSecret,
+			activeTypes,
+			activePtrs,
+		); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+func bindMember(
+	val reflect.Value,
+	member layout.Member,
+	names *namer,
+	at scope,
+	lookup func(string) (string, bool),
+	onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool),
+	inheritedSecret bool,
+	activeTypes []reflect.Type,
+	activePtrs []uintptr,
+) error {
+	fieldSecret := inheritedSecret || member.Secret
+
+	field, reachable := reachableField(val, member.Field.Index)
+	if !reachable {
+		return nil
+	}
+
+	switch {
+	case member.Promoted:
+		return bindStruct(
+			field,
+			names,
+			at.promoted(member),
+			lookup,
+			onBind,
+			fieldSecret,
+			activeTypes,
+			activePtrs,
+		)
+	case !at.owns(member):
+		return nil
+	case layout.IsNestedStructType(field.Type()):
+		return bindStruct(
+			field,
+			names,
+			at.nested(member.Key, field.Type()),
+			lookup,
+			onBind,
+			fieldSecret,
+			activeTypes,
+			activePtrs,
+		)
+	default:
+		return bindLeafField(
+			field,
+			member.Field,
+			names,
+			at.key.AppendToken(member.Key),
+			lookup,
+			onBind,
+			fieldSecret,
+		)
+	}
+}
+
+// reachableField reports the field at index when no nil pointer lies on the
+// way, such as an unexported embedded pointer that this package cannot
+// allocate.
+func reachableField(val reflect.Value, index []int) (reflect.Value, bool) {
+	field, err := val.FieldByIndexErr(index)
+
+	return field, err == nil
 }
 
 func bindStruct(

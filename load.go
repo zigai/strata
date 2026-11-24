@@ -411,6 +411,7 @@ func recordLayerOrigins(
 			Path:     layer.Path,
 			Line:     record.Line,
 			RawValue: record.RawValue,
+			IsSecret: false,
 		}
 
 		if keys.known(record.Key) {

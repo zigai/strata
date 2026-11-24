@@ -220,26 +220,34 @@ func ensureEmbeddedPointersVisited(val reflect.Value, visited map[reflect.Type]b
 		sf := typ.Field(i)
 		field := val.Field(i)
 
-		if sf.Anonymous && field.CanSet() && field.Kind() == reflect.Pointer &&
-			field.Type().Elem().Kind() == reflect.Struct {
-			// An excluded embedded struct contributes no keys, so allocating it
-			// would change the loaded value for no configuration purpose.
-			if layout.FieldKey(sf) == "-" && !layout.IsInline(sf) {
-				continue
-			}
-
-			elemType := field.Type().Elem()
-			if visited[elemType] {
-				continue
-			}
-
-			if field.IsNil() {
-				field.Set(reflect.New(elemType))
-			}
-
-			ensureEmbeddedPointersVisited(field.Elem(), visited)
+		elemType, ok := embeddedPointerElem(field, sf)
+		if !ok || visited[elemType] {
+			continue
 		}
+
+		if field.IsNil() {
+			field.Set(reflect.New(elemType))
+		}
+
+		ensureEmbeddedPointersVisited(field.Elem(), visited)
 	}
+}
+
+// embeddedPointerElem reports the struct type an anonymous pointer field points
+// at when defaults should allocate it. A field excluded from configuration
+// contributes no keys, so allocating it would change the loaded value for no
+// purpose.
+func embeddedPointerElem(field reflect.Value, sf reflect.StructField) (reflect.Type, bool) {
+	if !sf.Anonymous || !field.CanSet() || field.Kind() != reflect.Pointer ||
+		field.Type().Elem().Kind() != reflect.Struct {
+		return nil, false
+	}
+
+	if layout.FieldKey(sf) == "-" && !layout.IsInline(sf) {
+		return nil, false
+	}
+
+	return field.Type().Elem(), true
 }
 
 func callSetDefaults(d Defaulter) (err error) {
