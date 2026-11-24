@@ -376,6 +376,40 @@ func TestCobraSkipsOnlyRootLevelBuiltIns(t *testing.T) {
 	}
 }
 
+func TestCobraLoadsForUserGroupsNamedLikeBuiltIns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("port = 9000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"help", "completion"} {
+		t.Run(name, func(t *testing.T) {
+			var cfg bridgetest.Config
+
+			root := &cobra.Command{Use: bridgetest.AppName}
+			stratacobra.Bind(root, &cfg, strata.WithPath(path), strata.WithFormats("toml"))
+
+			group := &cobra.Command{Use: name}
+			group.AddCommand(&cobra.Command{Use: "report", RunE: noop})
+			root.AddCommand(group)
+
+			root.SetArgs([]string{name, "report"})
+
+			if err := root.Execute(); err != nil {
+				t.Fatal(err)
+			}
+
+			if cfg.Port != 9000 {
+				t.Errorf(
+					"%s report ran with port %d, want 9000 from the config file",
+					name,
+					cfg.Port,
+				)
+			}
+		})
+	}
+}
+
 func TestCobraDuplicateFlagNamePanics(t *testing.T) {
 	var cfg bridgetest.Config
 

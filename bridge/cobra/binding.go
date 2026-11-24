@@ -138,11 +138,21 @@ func isBuiltIn(cmd *cobra.Command) bool {
 	}
 
 	switch cmd.Name() {
-	case "help", "completion", cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
-		return true
+	case "help", cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
+		return !cmd.HasSubCommands()
+	case "completion":
+		return isDefaultCompletionCommand(cmd)
 	default:
 		return false
 	}
+}
+
+// Cobra's default completion command is the one that disables file completion.
+// A program's own command with that name loads configuration.
+func isDefaultCompletionCommand(cmd *cobra.Command) bool {
+	return cmd.ValidArgsFunction != nil &&
+		reflect.ValueOf(cmd.ValidArgsFunction).Pointer() ==
+			reflect.ValueOf(cobra.NoFileCompletions).Pointer()
 }
 
 // Flag adds a flag for key, a dotted key such as "db.port", to flagSet,
