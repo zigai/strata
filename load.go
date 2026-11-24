@@ -88,13 +88,14 @@ func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
 	err = env.Apply(target, env.Options{
 		Prefix: options.envPrefix,
 		Lookup: os.LookupEnv,
-		OnBind: func(key jsontext.Pointer, envVar, rawVal string) {
+		OnBind: func(key jsontext.Pointer, envVar, rawVal string, isSecret bool) {
 			meta.record(key, Origin{
 				Key:      "",
 				Source:   SourceEnv,
 				Path:     envVar,
 				Line:     0,
 				RawValue: rawVal,
+				IsSecret: isSecret,
 			})
 		},
 	})
@@ -118,17 +119,14 @@ func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
 }
 
 func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
-	recordDefault := func(key jsontext.Pointer, rawVal string, secret bool) {
-		if secret {
-			meta.markValueSecret(key)
-		}
-
+	recordDefault := func(key jsontext.Pointer, rawVal string, isSecret bool) {
 		meta.record(key, Origin{
 			Key:      "",
 			Source:   SourceDefault,
 			Path:     "",
 			Line:     0,
 			RawValue: rawVal,
+			IsSecret: isSecret,
 		})
 	}
 
@@ -416,9 +414,7 @@ func recordLayerOrigins(
 		}
 
 		if keys.known(record.Key) {
-			if keys.secret(record.Key) {
-				origin.RawValue = "[REDACTED]"
-			}
+			origin.IsSecret = keys.secret(record.Key)
 
 			meta.record(record.Key, origin)
 

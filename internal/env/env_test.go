@@ -57,7 +57,7 @@ func TestEnvBindingVariables(t *testing.T) {
 	c.SetDefaults()
 
 	recorded := make(map[jsontext.Pointer]string)
-	onBind := func(k jsontext.Pointer, envVar, raw string) {
+	onBind := func(k jsontext.Pointer, envVar, raw string, _ bool) {
 		recorded[k] = raw
 	}
 
@@ -328,7 +328,7 @@ func TestApplyBindsInlineFieldsUnderTheirOwnKeys(t *testing.T) {
 		env.Options{
 			Prefix: "TAPP_",
 			Lookup: nil,
-			OnBind: func(key jsontext.Pointer, _, raw string) { bound[key] = raw },
+			OnBind: func(key jsontext.Pointer, _, raw string, _ bool) { bound[key] = raw },
 		},
 	); err != nil {
 		t.Fatal(err)

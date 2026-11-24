@@ -256,5 +256,6 @@ func recordOrigin(meta *strata.Metadata, target *plan.Leaf, raw string) {
 		Path:     "--" + target.FlagName,
 		Line:     0,
 		RawValue: raw,
+		IsSecret: target.IsSecret,
 	})
 }

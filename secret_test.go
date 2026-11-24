@@ -284,6 +284,7 @@ func TestDefaultMetadataRedactsSecretsHeldThroughInterfaces(t *testing.T) {
 				Path:     "",
 				Line:     0,
 				RawValue: "[REDACTED]",
+				IsSecret: true,
 			}
 			if !found || origin != want {
 				t.Fatalf("default origin = %+v, found = %t; want %+v", origin, found, want)
@@ -796,5 +797,35 @@ func TestKeyNamedSecretIsNotSecret(t *testing.T) {
 		want,
 	) {
 		t.Fatalf("IsSecret by key = %v, want %v", got, want)
+	}
+}
+
+func TestLiteralRedactedTextIsNotSecret(t *testing.T) {
+	t.Parallel()
+
+	path := writeFile(t, "config.toml", "tag = '[REDACTED]'\n")
+
+	cfg, meta, err := strata.LoadWithMetadata[struct{ Tag string }](
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithContribution(func(_ any, meta *strata.Metadata) error {
+			meta.Record(
+				strata.Origin{Key: "tag", Source: "custom", RawValue: "real-value"},
+			)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.Tag != "[REDACTED]" {
+		t.Fatalf("Tag = %q, want the literal file value", cfg.Tag)
+	}
+
+	origin, found := meta.Where("tag")
+	if !found || origin.Source != "custom" || origin.RawValue != "real-value" ||
+		origin.IsSecret {
+		t.Fatalf("Where(tag) = %+v, %t; want custom real-value", origin, found)
 	}
 }

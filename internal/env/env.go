@@ -29,7 +29,7 @@ var (
 type Options struct {
 	Prefix string
 	Lookup func(string) (string, bool)
-	OnBind func(key jsontext.Pointer, envVar, rawVal string)
+	OnBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool)
 }
 
 type Var struct {
@@ -260,7 +260,7 @@ func bindEnvStruct(
 	names *namer,
 	at scope,
 	lookup func(string) (string, bool),
-	onBind func(key jsontext.Pointer, envVar, rawVal string),
+	onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool),
 	inheritedSecret bool,
 	activeTypes []reflect.Type,
 	activePtrs []uintptr,
@@ -338,7 +338,7 @@ func bindStruct(
 	names *namer,
 	at scope,
 	lookup func(string) (string, bool),
-	onBind func(key jsontext.Pointer, envVar, rawVal string),
+	onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool),
 	inheritedSecret bool,
 	activeTypes []reflect.Type,
 	activePtrs []uintptr,
@@ -373,7 +373,7 @@ func bindPointerStructField(
 	names *namer,
 	at scope,
 	lookup func(string) (string, bool),
-	onBind func(key jsontext.Pointer, envVar, rawVal string),
+	onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool),
 	inheritedSecret bool,
 	activeTypes []reflect.Type,
 	activePtrs []uintptr,
@@ -407,11 +407,11 @@ func bindPointerStructField(
 	tmp := reflect.New(elemType)
 	boundCount := 0
 
-	countBind := func(k jsontext.Pointer, envVar, rawVal string) {
+	countBind := func(k jsontext.Pointer, envVar, rawVal string, isSecret bool) {
 		boundCount++
 
 		if onBind != nil {
-			onBind(k, envVar, rawVal)
+			onBind(k, envVar, rawVal, isSecret)
 		}
 	}
 
@@ -441,7 +441,7 @@ func bindLeafField(
 	names *namer,
 	key jsontext.Pointer,
 	lookup func(string) (string, bool),
-	onBind func(key jsontext.Pointer, envVar, rawVal string),
+	onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool),
 	inheritedSecret bool,
 ) error {
 	envVar, rawVal, found := lookupEnvValue(sf, names, key, lookup)
@@ -479,7 +479,7 @@ func bindLeafField(
 	}
 
 	if onBind != nil {
-		onBind(key, envVar, recordVal)
+		onBind(key, envVar, recordVal, secret)
 	}
 
 	return nil

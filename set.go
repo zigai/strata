@@ -149,6 +149,7 @@ func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 					Path:     "",
 					Line:     0,
 					RawValue: "",
+					IsSecret: false,
 				},
 				Suggestion: keypath.Format(keys.suggest(key)),
 			}}

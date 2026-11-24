@@ -63,7 +63,7 @@ func NewMetadata() *Metadata {
 func (m *Metadata) Where(dotted string) (Origin, bool) {
 	key, err := keypath.Parse(dotted)
 	if m == nil || err != nil {
-		return Origin{Key: "", Source: "", Path: "", Line: 0, RawValue: ""}, false
+		return Origin{Key: "", Source: "", Path: "", Line: 0, RawValue: "", IsSecret: false}, false
 	}
 
 	m.mu.RLock()
@@ -77,7 +77,7 @@ func (m *Metadata) Where(dotted string) (Origin, bool) {
 		return origin, true
 	}
 
-	return Origin{Key: "", Source: "", Path: "", Line: 0, RawValue: ""}, false
+	return Origin{Key: "", Source: "", Path: "", Line: 0, RawValue: "", IsSecret: false}, false
 }
 
 // Record stores the origin for a configuration key.
@@ -85,8 +85,9 @@ func (m *Metadata) Where(dotted string) (Origin, bool) {
 // An existing entry for the same key is replaced, so a Metadata always
 // describes the layer whose value won. Tokens that name declared fields are
 // spelled as the target type declares them, as [Metadata.Where] matches them;
-// map entries keep their exact spelling. An origin whose key is malformed is
-// ignored. A nil receiver is a no-op.
+// map entries keep their exact spelling. An origin marked [Origin.IsSecret]
+// marks the key secret, and its raw value is stored as "[REDACTED]". An origin
+// whose key is malformed is ignored. A nil receiver is a no-op.
 func (m *Metadata) Record(origin Origin) {
 	key, err := keypath.Parse(origin.Key)
 	if m == nil || err != nil {
@@ -114,6 +115,7 @@ func (m *Metadata) RecordSecret(dotted string) {
 	for recordedKey, origin := range m.origins {
 		if m.isSecretLocked(recordedKey) {
 			origin.RawValue = "[REDACTED]"
+			origin.IsSecret = true
 			m.origins[recordedKey] = origin
 		}
 	}
@@ -225,8 +227,13 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin) {
 	key = m.secretKeys.canonical(key)
 	origin.Key = keypath.Format(key)
 
+	if origin.IsSecret {
+		m.markSecret(secretValue, key)
+	}
+
 	if m.isSecretLocked(key) {
 		origin.RawValue = "[REDACTED]"
+		origin.IsSecret = true
 	}
 
 	if m.secretKeys.sequence(key) {
@@ -238,14 +245,6 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin) {
 	}
 
 	m.origins[key] = origin
-}
-
-func (m *Metadata) markValueSecret(key jsontext.Pointer) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.initMapsLocked()
-	m.markSecret(secretValue, key)
 }
 
 func (m *Metadata) removeDescendants(key jsontext.Pointer) {

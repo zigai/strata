@@ -65,6 +65,10 @@ type Origin struct {
 	// file literals; TOML and Go defaults use rendered values. Secrets are always
 	// "[REDACTED]".
 	RawValue string
+
+	// IsSecret reports that the origin supplied a secret value. Its raw value is
+	// stored as "[REDACTED]".
+	IsSecret bool
 }
 
 // Location formats this origin as a layer and location, such as
