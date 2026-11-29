@@ -1891,3 +1891,18 @@ func TestSetReadsUpToTheLoadSizeLimit(t *testing.T) {
 		t.Fatalf("Set without the limit = %v, want ErrFileTooLarge", err)
 	}
 }
+
+func TestSetEditErrorNamesTheDottedKey(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		DB struct{ Port int }
+	}
+
+	path := writeFile(t, "config.toml", "db = 5\n")
+
+	err := strata.Set[config](path, "db.port", 8080)
+	if err == nil || !strings.HasPrefix(err.Error(), "update db.port in ") {
+		t.Fatalf("Set through a scalar = %v, want an error naming db.port", err)
+	}
+}

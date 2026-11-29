@@ -261,7 +261,12 @@ func editFile(targetPath string, edits []fileEdit, opts *loadOptions) (err error
 				return &secretValueError{cause: err}
 			}
 
-			return fmt.Errorf("update %s in %s: %w", change.key, targetPath, err)
+			return fmt.Errorf(
+				"update %s in %s: %w",
+				keypath.Format(change.key),
+				targetPath,
+				err,
+			)
 		}
 	}
 
