@@ -39,6 +39,20 @@ type Var struct {
 	IsSecret bool
 }
 
+type namer struct {
+	prefix   string
+	tagged   map[string]bool
+	exact    map[string]int
+	replaced map[string]int
+	aliases  map[string]int
+}
+
+type derivedName struct {
+	primary  string
+	alias    string
+	replaced bool
+}
+
 // scope is where a struct value sits: the key it is reached by, and the layout
 // whose keys it contributes to, with the index path from that layout's struct.
 // A promoted struct shares the scope of the struct that holds it.
@@ -70,7 +84,7 @@ func Apply(target any, opts Options) error {
 
 	return bindEnvStruct(
 		elem,
-		normalizePrefix(opts.Prefix),
+		newNamer(elem.Type(), opts.Prefix),
 		rootScope(elem.Type()),
 		lookup,
 		opts.OnBind,
@@ -89,9 +103,36 @@ func Describe(typ reflect.Type, prefix string) []Var {
 		return nil
 	}
 
+	names := newNamer(typ, prefix)
+
 	var vars []Var
 
-	describeStruct(typ, normalizePrefix(prefix), rootScope(typ), false, nil, &vars)
+	walkLeaves(
+		typ,
+		rootScope(typ),
+		false,
+		nil,
+		func(sf reflect.StructField, key jsontext.Pointer, secret bool) {
+			if !envDecodable(sf.Type) {
+				return
+			}
+
+			candidates := names.candidates(sf, key)
+			if len(candidates) == 0 {
+				return
+			}
+
+			vars = append(
+				vars,
+				Var{
+					Key:      key,
+					Name:     documentedName(sf, candidates),
+					Names:    candidates,
+					IsSecret: secret,
+				},
+			)
+		},
+	)
 
 	return vars
 }
@@ -133,13 +174,12 @@ func (at scope) owns(member layout.Member) bool {
 	return ok && slices.Equal(field.Index, append(slices.Clone(at.index), member.Field.Index...))
 }
 
-func describeStruct(
+func walkLeaves(
 	typ reflect.Type,
-	prefix string,
 	at scope,
 	inheritedSecret bool,
 	active []reflect.Type,
-	vars *[]Var,
+	visit func(sf reflect.StructField, key jsontext.Pointer, secret bool),
 ) {
 	if slices.Contains(active, typ) {
 		return
@@ -148,17 +188,16 @@ func describeStruct(
 	active = append(active, typ)
 
 	for _, member := range layout.MembersOf(typ) {
-		describeMember(member, prefix, at, inheritedSecret, active, vars)
+		walkMember(member, at, inheritedSecret, active, visit)
 	}
 }
 
-func describeMember(
+func walkMember(
 	member layout.Member,
-	prefix string,
 	at scope,
 	inheritedSecret bool,
 	active []reflect.Type,
-	vars *[]Var,
+	visit func(sf reflect.StructField, key jsontext.Pointer, secret bool),
 ) {
 	sf := member.Field
 	if !sf.IsExported() || member.Rest {
@@ -173,7 +212,7 @@ func describeMember(
 	}
 
 	if member.Promoted {
-		describeStruct(fieldType, prefix, at.promoted(member), secret, active, vars)
+		walkLeaves(fieldType, at.promoted(member), secret, active, visit)
 		return
 	}
 
@@ -182,25 +221,11 @@ func describeMember(
 	}
 
 	if layout.IsNestedStructType(fieldType) {
-		describeStruct(fieldType, prefix, at.nested(member.Key, fieldType), secret, active, vars)
+		walkLeaves(fieldType, at.nested(member.Key, fieldType), secret, active, visit)
 		return
 	}
 
-	if !envDecodable(sf.Type) {
-		return
-	}
-
-	key := at.key.AppendToken(member.Key)
-
-	names := candidateNames(sf, prefix, key)
-	if len(names) == 0 {
-		return
-	}
-
-	*vars = append(
-		*vars,
-		Var{Key: key, Name: documentedName(sf, names), Names: names, IsSecret: secret},
-	)
+	visit(sf, at.key.AppendToken(member.Key), secret)
 }
 
 func documentedName(sf reflect.StructField, names []string) string {
@@ -232,7 +257,7 @@ func envDecodable(typ reflect.Type) bool {
 
 func bindEnvStruct(
 	val reflect.Value,
-	prefix string,
+	names *namer,
 	at scope,
 	lookup func(string) (string, bool),
 	onBind func(key jsontext.Pointer, envVar, rawVal string),
@@ -262,7 +287,7 @@ func bindEnvStruct(
 		case member.Promoted:
 			err = bindStruct(
 				field,
-				prefix,
+				names,
 				at.promoted(member),
 				lookup,
 				onBind,
@@ -274,7 +299,7 @@ func bindEnvStruct(
 		case layout.IsNestedStructType(field.Type()):
 			err = bindStruct(
 				field,
-				prefix,
+				names,
 				at.nested(member.Key, field.Type()),
 				lookup,
 				onBind,
@@ -286,7 +311,7 @@ func bindEnvStruct(
 			err = bindLeafField(
 				field,
 				member.Field,
-				prefix,
+				names,
 				at.key.AppendToken(member.Key),
 				lookup,
 				onBind,
@@ -304,7 +329,7 @@ func bindEnvStruct(
 
 func bindStruct(
 	field reflect.Value,
-	prefix string,
+	names *namer,
 	at scope,
 	lookup func(string) (string, bool),
 	onBind func(key jsontext.Pointer, envVar, rawVal string),
@@ -315,7 +340,7 @@ func bindStruct(
 	if field.Kind() == reflect.Pointer {
 		return bindPointerStructField(
 			field,
-			prefix,
+			names,
 			at,
 			lookup,
 			onBind,
@@ -327,7 +352,7 @@ func bindStruct(
 
 	return bindEnvStruct(
 		field,
-		prefix,
+		names,
 		at,
 		lookup,
 		onBind,
@@ -339,7 +364,7 @@ func bindStruct(
 
 func bindPointerStructField(
 	field reflect.Value,
-	prefix string,
+	names *namer,
 	at scope,
 	lookup func(string) (string, bool),
 	onBind func(key jsontext.Pointer, envVar, rawVal string),
@@ -363,7 +388,7 @@ func bindPointerStructField(
 
 		return bindEnvStruct(
 			field.Elem(),
-			prefix,
+			names,
 			at,
 			lookup,
 			onBind,
@@ -386,7 +411,7 @@ func bindPointerStructField(
 
 	if err := bindEnvStruct(
 		tmp.Elem(),
-		prefix,
+		names,
 		at,
 		lookup,
 		countBind,
@@ -407,13 +432,13 @@ func bindPointerStructField(
 func bindLeafField(
 	field reflect.Value,
 	sf reflect.StructField,
-	prefix string,
+	names *namer,
 	key jsontext.Pointer,
 	lookup func(string) (string, bool),
 	onBind func(key jsontext.Pointer, envVar, rawVal string),
 	inheritedSecret bool,
 ) error {
-	envVar, rawVal, found := lookupEnvValue(sf, prefix, key, lookup)
+	envVar, rawVal, found := lookupEnvValue(sf, names, key, lookup)
 	if !found {
 		return nil
 	}
@@ -456,11 +481,11 @@ func bindLeafField(
 
 func lookupEnvValue(
 	sf reflect.StructField,
-	prefix string,
+	names *namer,
 	key jsontext.Pointer,
 	lookup func(string) (string, bool),
 ) (string, string, bool) {
-	for _, name := range candidateNames(sf, prefix, key) {
+	for _, name := range names.candidates(sf, key) {
 		if val, ok := lookup(name); ok {
 			return name, val, true
 		}
@@ -469,43 +494,123 @@ func lookupEnvValue(
 	return "", "", false
 }
 
+func newNamer(typ reflect.Type, prefix string) *namer {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+
+	n := &namer{
+		prefix:   normalizePrefix(prefix),
+		tagged:   make(map[string]bool),
+		exact:    make(map[string]int),
+		replaced: make(map[string]int),
+		aliases:  make(map[string]int),
+	}
+
+	walkLeaves(
+		typ,
+		rootScope(typ),
+		false,
+		nil,
+		func(sf reflect.StructField, key jsontext.Pointer, _ bool) {
+			if isEnvSkipped(sf) {
+				return
+			}
+
+			for _, name := range taggedNames(sf, n.prefix) {
+				n.tagged[name] = true
+			}
+
+			derived := n.derive(key)
+
+			switch {
+			case derived.primary == "":
+			case derived.replaced:
+				n.replaced[derived.primary]++
+			default:
+				n.exact[derived.primary]++
+			}
+
+			if derived.alias != "" {
+				n.aliases[derived.alias]++
+			}
+		},
+	)
+
+	return n
+}
+
 // Derived names require a prefix so generic process variables such as PORT
 // and HOST cannot bind accidentally.
-func candidateNames(sf reflect.StructField, prefix string, key jsontext.Pointer) []string {
+func (n *namer) candidates(sf reflect.StructField, key jsontext.Pointer) []string {
 	if isEnvSkipped(sf) {
 		return nil
 	}
 
-	var names []string
+	names := taggedNames(sf, n.prefix)
+	derived := n.derive(key)
 
-	tag, _, _ := strings.Cut(sf.Tag.Get("env"), ",")
-	if tag = strings.TrimSpace(tag); tag != "" {
-		if prefix != "" {
-			names = append(names, prefix+tag)
-		}
-
-		names = append(names, tag)
+	if derived.primary != "" && !slices.Contains(names, derived.primary) && n.ownsPrimary(derived) {
+		names = append(names, derived.primary)
 	}
 
-	if prefix == "" {
-		return names
-	}
-
-	var parts []string
-	for token := range key.Tokens() {
-		parts = append(parts, toUpperSnake(token))
-	}
-
-	if len(parts) > 1 {
-		names = append(names, prefix+strings.Join(parts, "__"))
-	}
-
-	single := prefix + strings.Join(parts, "_")
-	if !slices.Contains(names, single) {
-		names = append(names, single)
+	if alias := derived.alias; alias != "" && !slices.Contains(names, alias) && !n.tagged[alias] &&
+		n.exact[alias]+n.replaced[alias] == 0 && n.aliases[alias] == 1 {
+		names = append(names, alias)
 	}
 
 	return names
+}
+
+func (n *namer) ownsPrimary(derived derivedName) bool {
+	switch {
+	case n.tagged[derived.primary]:
+		return false
+	case derived.replaced:
+		return n.exact[derived.primary] == 0 && n.replaced[derived.primary] == 1
+	default:
+		return n.exact[derived.primary] == 1
+	}
+}
+
+func taggedNames(sf reflect.StructField, prefix string) []string {
+	tag, _, _ := strings.Cut(sf.Tag.Get("env"), ",")
+	if tag = strings.TrimSpace(tag); tag == "" {
+		return nil
+	}
+
+	if prefix == "" {
+		return []string{tag}
+	}
+
+	return []string{prefix + tag, tag}
+}
+
+func (n *namer) derive(key jsontext.Pointer) derivedName {
+	if n.prefix == "" {
+		return derivedName{primary: "", alias: "", replaced: false}
+	}
+
+	var (
+		parts    []string
+		replaced bool
+	)
+
+	for token := range key.Tokens() {
+		part, changed := envToken(token)
+		parts = append(parts, part)
+		replaced = replaced || changed
+	}
+
+	if len(parts) == 1 {
+		return derivedName{primary: n.prefix + parts[0], alias: "", replaced: replaced}
+	}
+
+	return derivedName{
+		primary:  n.prefix + strings.Join(parts, "__"),
+		alias:    n.prefix + strings.Join(parts, "_"),
+		replaced: replaced,
+	}
 }
 
 func isEnvSkipped(sf reflect.StructField) bool {
@@ -519,8 +624,19 @@ func isEnvSkipped(sf reflect.StructField) bool {
 	return strings.TrimSpace(name) == "-"
 }
 
-func toUpperSnake(s string) string {
-	return strings.ToUpper(layout.ToSnakeCase(s))
+func envToken(token string) (string, bool) {
+	replaced := false
+	name := strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' {
+			return r
+		}
+
+		replaced = true
+
+		return '_'
+	}, strings.ToUpper(layout.ToSnakeCase(token)))
+
+	return name, replaced
 }
 
 func unmarshalValue(field reflect.Value, raw string) error {

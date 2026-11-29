@@ -440,3 +440,89 @@ func TestEnvVarsMatchesWhatLoadReads(t *testing.T) {
 		})
 	}
 }
+
+func TestDerivedEnvironmentNamesAreShellIdentifiers(t *testing.T) {
+	type config struct {
+		LogLevel string `json:"log-level"`
+		Dotted   string `json:"a.b"`
+	}
+
+	vars := strata.EnvVars[config]("APP_")
+	for _, v := range vars {
+		for _, name := range v.Names {
+			if strings.ContainsFunc(name, func(r rune) bool {
+				return (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_'
+			}) {
+				t.Errorf("key %s reads %s, which a shell cannot export", v.Key, name)
+			}
+		}
+	}
+
+	t.Setenv("APP_LOG_LEVEL", "debug")
+
+	cfg, err := strata.Load[config](strata.WithEnvPrefix("APP_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.LogLevel != "debug" {
+		t.Fatalf("LogLevel = %q, want it bound from APP_LOG_LEVEL", cfg.LogLevel)
+	}
+}
+
+func TestDerivedEnvironmentNameSetsOneKey(t *testing.T) {
+	type config struct {
+		AB string `json:"a_b"`
+		A  struct{ B string }
+	}
+
+	for name, want := range map[string]config{
+		"APP_A_B":  {AB: "set", A: struct{ B string }{B: ""}},
+		"APP_A__B": {AB: "", A: struct{ B string }{B: "set"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "set")
+
+			cfg, err := strata.Load[config](strata.WithEnvPrefix("APP_"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if cfg != want {
+				t.Fatalf("%s loaded %+v, want %+v", name, cfg, want)
+			}
+		})
+	}
+
+	names := make(map[string][]string)
+	for _, v := range strata.EnvVars[config]("APP_") {
+		names[v.Key] = v.Names
+	}
+
+	if !slices.Equal(names["a.b"], []string{"APP_A__B"}) ||
+		slices.Contains(names["a_b"], "APP_A__B") || len(names["a_b"]) == 0 {
+		t.Errorf("environment names by key = %v, want a.b read only from APP_A__B", names)
+	}
+}
+
+func TestDerivedEnvironmentNameBindsTheExactlySpelledKey(t *testing.T) {
+	type config struct {
+		Hyphen     string `json:"log-level"`
+		Underscore string `json:"log_level"`
+	}
+
+	t.Setenv("APP_LOG_LEVEL", "debug")
+
+	cfg, err := strata.Load[config](strata.WithEnvPrefix("APP_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.Underscore != "debug" || cfg.Hyphen != "" {
+		t.Fatalf(
+			"log_level = %q, log-level = %q; want only log_level set",
+			cfg.Underscore,
+			cfg.Hyphen,
+		)
+	}
+}
