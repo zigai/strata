@@ -74,10 +74,10 @@ func TestDefaultRawValuesMatchFormatting(t *testing.T) {
 
 	recorded := make(map[jsontext.Pointer]string)
 
-	if err := defaulter.Apply(&cfg, func(key jsontext.Pointer, rawVal string) {
+	if err := defaulter.Report(&cfg, func(key jsontext.Pointer, rawVal string, _ bool) {
 		recorded[key] = rawVal
 	}); err != nil {
-		t.Fatalf("Apply: %v", err)
+		t.Fatalf("Report: %v", err)
 	}
 
 	typ := reflect.TypeOf(cfg)
@@ -130,10 +130,10 @@ func TestInterceptingTypesAreNotFormattedByKind(t *testing.T) {
 	}
 	recorded := make(map[jsontext.Pointer]string)
 
-	if err := defaulter.Apply(&cfg, func(key jsontext.Pointer, rawVal string) {
+	if err := defaulter.Report(&cfg, func(key jsontext.Pointer, rawVal string, _ bool) {
 		recorded[key] = rawVal
 	}); err != nil {
-		t.Fatalf("Apply: %v", err)
+		t.Fatalf("Report: %v", err)
 	}
 
 	for key, want := range map[jsontext.Pointer]string{

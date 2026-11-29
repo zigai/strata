@@ -94,7 +94,7 @@ func Init[T any](targetPath string, opts ...InitOption) (err error) {
 	}
 
 	var target T
-	if err := defaulter.Apply(&target, nil); err != nil {
+	if err := defaulter.Apply(&target); err != nil {
 		return fmt.Errorf("apply defaults for template: %w", err)
 	}
 

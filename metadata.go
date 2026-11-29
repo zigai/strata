@@ -224,10 +224,6 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin) {
 	key = m.secretKeys.canonical(key)
 	origin.Key = keypath.Format(key)
 
-	if origin.RawValue == "[REDACTED]" {
-		m.markSecret(secretValue, key)
-	}
-
 	if m.isSecretLocked(key) {
 		origin.RawValue = "[REDACTED]"
 	}
@@ -241,6 +237,14 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin) {
 	}
 
 	m.origins[key] = origin
+}
+
+func (m *Metadata) markValueSecret(key jsontext.Pointer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.initMapsLocked()
+	m.markSecret(secretValue, key)
 }
 
 func (m *Metadata) removeDescendantsLocked(key jsontext.Pointer) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,7 +74,7 @@ func TestApplyDefaults(t *testing.T) {
 
 		var cfg appConfig
 
-		err := defaulter.Apply(cfg, nil)
+		err := defaulter.Apply(cfg)
 		if !errors.Is(err, defaulter.ErrInvalidTarget) {
 			t.Fatalf("expected ErrInvalidTarget, got %v", err)
 		}
@@ -84,7 +85,7 @@ func TestApplyDefaults(t *testing.T) {
 
 		var cfg *appConfig
 
-		err := defaulter.Apply(cfg, nil)
+		err := defaulter.Apply(cfg)
 		if !errors.Is(err, defaulter.ErrInvalidTarget) {
 			t.Fatalf("expected ErrInvalidTarget, got %v", err)
 		}
@@ -97,12 +98,16 @@ func TestApplyDefaults(t *testing.T) {
 
 		recorded := make(map[jsontext.Pointer]string)
 
-		recordFn := func(key jsontext.Pointer, val string) {
+		recordFn := func(key jsontext.Pointer, val string, _ bool) {
 			recorded[key] = val
 		}
 
-		if err := defaulter.Apply(&cfg, recordFn); err != nil {
+		if err := defaulter.Apply(&cfg); err != nil {
 			t.Fatalf("ApplyDefaults error: %v", err)
+		}
+
+		if err := defaulter.Report(&cfg, recordFn); err != nil {
+			t.Fatalf("Report error: %v", err)
 		}
 
 		if cfg.AppName != "default-app" {
@@ -150,7 +155,7 @@ func TestEmbeddedNilPointerDefaulter(t *testing.T) {
 	t.Parallel()
 
 	var cfg OuterConfig
-	if err := defaulter.Apply(&cfg, nil); err != nil {
+	if err := defaulter.Apply(&cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -167,7 +172,7 @@ func TestNestedEmbeddedNilPointerDefaulter(t *testing.T) {
 	t.Parallel()
 
 	var cfg nestedOuterConfig
-	if err := defaulter.Apply(&cfg, nil); err != nil {
+	if err := defaulter.Apply(&cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -184,11 +189,132 @@ func TestEmbeddedDefaulterCalledOnce(t *testing.T) {
 	t.Parallel()
 
 	cfg := struct{ CountingEmbeddedDefaulter }{}
-	if err := defaulter.Apply(&cfg, nil); err != nil {
+	if err := defaulter.Apply(&cfg); err != nil {
 		t.Fatal(err)
 	}
 
 	if cfg.Calls != 1 {
 		t.Errorf("SetDefaults called %d times on the same embedded object, want 1", cfg.Calls)
+	}
+}
+
+type allocatedDatabase struct {
+	Host string
+	Port int
+}
+
+func (d *allocatedDatabase) SetDefaults() {
+	d.Host = "localhost"
+	d.Port = 5432
+}
+
+type allocatedHolder struct {
+	DB    allocatedDatabase
+	Extra *allocatedHolderExtra
+}
+
+type allocatedHolderExtra struct{ DB allocatedDatabase }
+
+type allocatingConfig struct {
+	Holder *allocatedHolder
+	Copied *allocatedHolder
+}
+
+func (c *allocatingConfig) SetDefaults() {
+	c.Holder = &allocatedHolder{
+		DB:    allocatedDatabase{Host: "", Port: 7000},
+		Extra: &allocatedHolderExtra{DB: allocatedDatabase{Host: "replica", Port: 0}},
+	}
+}
+
+func TestSetDefaultsReachesSubtreesTheParentAllocates(t *testing.T) {
+	t.Parallel()
+
+	var cfg allocatingConfig
+	if err := defaulter.Apply(&cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := cfg.Holder.DB; got != (allocatedDatabase{Host: "localhost", Port: 7000}) {
+		t.Errorf("holder.db = %+v, want the parent's port over the nested host default", got)
+	}
+
+	if got := cfg.Holder.Extra.DB; got != (allocatedDatabase{Host: "replica", Port: 5432}) {
+		t.Errorf("holder.extra.db = %+v, want the parent's host over the nested port default", got)
+	}
+
+	if cfg.Copied != nil {
+		t.Errorf("copied = %+v, want a pointer the parent left nil to stay nil", cfg.Copied)
+	}
+}
+
+type readyPeer struct{ Name string }
+
+type readyDatabase struct {
+	Port  int
+	ready bool
+	peer  *readyPeer
+}
+
+func (d *readyDatabase) SetDefaults() {
+	d.Port = 5432
+	d.ready = true
+}
+
+type readyConfig struct{ DB *readyDatabase }
+
+func (c *readyConfig) SetDefaults() {
+	c.DB = &readyDatabase{Port: 7000, ready: false, peer: &readyPeer{Name: "peer"}}
+}
+
+func TestSetDefaultsKeepsPrivateInitializationOfParentAllocatedStructs(t *testing.T) {
+	t.Parallel()
+
+	var cfg readyConfig
+	if err := defaulter.Apply(&cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := *cfg.DB; got.Port != 7000 || !got.ready || got.peer == nil ||
+		got.peer.Name != "peer" {
+		t.Errorf(
+			"db = %+v, want the parent's port and peer and the nested private initialization",
+			got,
+		)
+	}
+}
+
+type countedDatabase struct{ Port int }
+
+//nolint:gochecknoglobals // counts calls on a type only one test uses
+var countedDatabaseCalls atomic.Int32
+
+func (d *countedDatabase) SetDefaults() {
+	d.Port = 5432
+
+	countedDatabaseCalls.Add(1)
+}
+
+type sharedHolder struct{ DB *countedDatabase }
+
+type sharingConfig struct {
+	DB     *countedDatabase
+	Holder *sharedHolder
+}
+
+func (c *sharingConfig) SetDefaults() { c.Holder = &sharedHolder{DB: c.DB} }
+
+func TestSetDefaultsRunsOnceOnStructsTheParentShares(t *testing.T) {
+	t.Parallel()
+
+	var cfg sharingConfig
+	if err := defaulter.Apply(&cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := countedDatabaseCalls.Load()
+	if cfg.Holder.DB != cfg.DB || calls != 1 || cfg.DB.Port != 5432 {
+		t.Errorf("db = %+v after %d calls, shared = %t; want one call on one database",
+			*cfg.DB, calls, cfg.Holder.DB == cfg.DB)
 	}
 }

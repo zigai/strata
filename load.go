@@ -118,7 +118,11 @@ func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
 }
 
 func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
-	recordDefault := func(key jsontext.Pointer, rawVal string) {
+	recordDefault := func(key jsontext.Pointer, rawVal string, secret bool) {
+		if secret {
+			meta.markValueSecret(key)
+		}
+
 		meta.record(key, Origin{
 			Key:      "",
 			Source:   SourceDefault,
@@ -128,20 +132,14 @@ func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
 		})
 	}
 
-	if opts.defaultsFunc == nil {
-		if err := defaulter.Apply(target, recordDefault); err != nil {
-			return fmt.Errorf("apply defaults: %w", err)
-		}
-
-		return nil
-	}
-
-	if err := defaulter.Apply(target, nil); err != nil {
+	if err := defaulter.Apply(target); err != nil {
 		return fmt.Errorf("apply defaults: %w", err)
 	}
 
-	if err := opts.defaultsFunc(target); err != nil {
-		return err
+	if opts.defaultsFunc != nil {
+		if err := opts.defaultsFunc(target); err != nil {
+			return err
+		}
 	}
 
 	if err := defaulter.Report(target, recordDefault); err != nil {

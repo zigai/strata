@@ -68,7 +68,7 @@ func Bind[T any](root *cobra.Command, cfg *T, opts ...strata.Option) *Binding[T]
 	}
 
 	var defaults T
-	if err := defaulter.Apply(&defaults, nil); err != nil {
+	if err := defaulter.Apply(&defaults); err != nil {
 		panic(err)
 	}
 

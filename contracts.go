@@ -11,6 +11,10 @@ import (
 // implements Defaulter, before reading any configuration layer. SetDefaults MUST
 // be idempotent; it runs once per [Load] or [LoadInto] call.
 //
+// Nested structs run first, so a parent's SetDefaults overrides the defaults
+// of the structs it holds. A struct the parent's SetDefaults allocates gets its
+// own defaults in the fields the parent left at their zero value.
+//
 // A panic from SetDefaults is recovered and returned as an error wrapping
 // [ErrSetDefaultsPanicked] rather than being allowed to escape. A promoted
 // method on a nil embedded pointer therefore fails the load instead of the

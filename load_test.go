@@ -1071,3 +1071,36 @@ func TestShallowerFieldsOwnTheirKeys(t *testing.T) {
 		)
 	}
 }
+
+type nestedDefaultsDatabase struct{ Port int }
+
+func (d *nestedDefaultsDatabase) SetDefaults() { d.Port = 5432 }
+
+type nestedDefaultsParent struct {
+	DB      nestedDefaultsDatabase
+	Replica *nestedDefaultsDatabase
+	Backup  *nestedDefaultsDatabase
+}
+
+func (c *nestedDefaultsParent) SetDefaults() {
+	c.DB.Port = 6000
+	c.Replica = &nestedDefaultsDatabase{Port: 7000}
+}
+
+func TestParentSetDefaultsWinsOverNestedSetDefaults(t *testing.T) {
+	t.Parallel()
+
+	cfg, meta, err := strata.LoadWithMetadata[nestedDefaultsParent]()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.DB.Port != 6000 || cfg.Replica.Port != 7000 || cfg.Backup.Port != 5432 {
+		t.Fatalf("db = %d, replica = %d, backup = %d; want 6000, 7000, 5432",
+			cfg.DB.Port, cfg.Replica.Port, cfg.Backup.Port)
+	}
+
+	if origin, _ := meta.Where("replica.port"); origin.RawValue != "7000" {
+		t.Fatalf("replica.port origin = %+v, want 7000", origin)
+	}
+}

@@ -806,3 +806,24 @@ func TestLiteralDottedKeysKeepTheirOwnOrigins(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteralRedactedValueDoesNotMarkKeySecret(t *testing.T) {
+	path := writeFile(t, "config.toml", "token = \"[REDACTED]\"\n")
+	t.Setenv("PROVENANCE_TOKEN", "visible")
+
+	type config struct{ Token string }
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithEnvPrefix("PROVENANCE_"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origin, _ := meta.Where("token")
+	if cfg.Token != "visible" || origin.RawValue != "visible" {
+		t.Fatalf("Token = %q, Where(token) = %+v", cfg.Token, origin)
+	}
+}

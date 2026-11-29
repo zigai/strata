@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/zigai/strata/internal/keypath"
 	"github.com/zigai/strata/internal/layout"
@@ -30,9 +31,20 @@ type secretVisit struct {
 	length  int
 }
 
+type pointerVisit struct {
+	typ     reflect.Type
+	pointer uintptr
+}
+
+// visitor walks a tree in one of three modes: apply calls SetDefaults, fill
+// gives defaults to the structs a SetDefaults call allocated, and report, set
+// when neither is, passes default leaves to report. defaulted holds the struct
+// pointers apply and fill have reached.
 type visitor struct {
-	report func(key jsontext.Pointer, rawVal string)
-	apply  bool
+	report    func(key jsontext.Pointer, rawVal string, secret bool)
+	apply     bool
+	fill      bool
+	defaulted map[pointerVisit]bool
 }
 
 // scope is where a struct value sits: the key it is reached by, and the layout
@@ -44,7 +56,11 @@ type scope struct {
 	index  []int
 }
 
-func Apply(target any, onDefault func(key jsontext.Pointer, rawVal string)) error {
+// Apply calls SetDefaults on target and on every nested struct, innermost
+// first, so an outer struct's defaults win over those of the structs it holds.
+// A struct that an outer SetDefaults allocates gets its own defaults in the
+// fields the outer one left zero.
+func Apply(target any) error {
 	if target == nil {
 		return ErrInvalidTarget
 	}
@@ -61,23 +77,20 @@ func Apply(target any, onDefault func(key jsontext.Pointer, rawVal string)) erro
 
 	ensureEmbeddedPointers(elem)
 
-	if d, ok := target.(Defaulter); ok && !isPromotedSetDefaults(target) {
-		if err := callSetDefaults(d); err != nil {
-			return err
-		}
+	v := &visitor{report: nil, apply: true, fill: false, defaulted: make(map[pointerVisit]bool)}
+	v.defaulted[visitOf(val)] = true
+	at := rootScope(elem.Type())
+
+	if err := recurseDefaults(elem, at, v, false, nil, nil); err != nil {
+		return err
 	}
 
-	return recurseDefaults(
-		elem,
-		rootScope(elem.Type()),
-		&visitor{report: onDefault, apply: true},
-		false,
-		nil,
-		nil,
-	)
+	return setDefaults(val, at, v, nil, nil)
 }
 
-func Report(target any, onDefault func(key jsontext.Pointer, rawVal string)) error {
+// Report passes every default leaf to onDefault. A value that is secret, by
+// declaration or because it holds a secret, is passed as "[REDACTED]".
+func Report(target any, onDefault func(key jsontext.Pointer, rawVal string, secret bool)) error {
 	if target == nil {
 		return ErrInvalidTarget
 	}
@@ -90,7 +103,7 @@ func Report(target any, onDefault func(key jsontext.Pointer, rawVal string)) err
 	return recurseDefaults(
 		val.Elem(),
 		rootScope(val.Elem().Type()),
-		&visitor{report: onDefault, apply: false},
+		&visitor{report: onDefault, apply: false, fill: false, defaulted: nil},
 		false,
 		nil,
 		nil,
@@ -390,11 +403,11 @@ func recordDefaultLeaf(field reflect.Value, fullKey jsontext.Pointer, v *visitor
 	}
 
 	if isSecret || ContainsSecrets(field) {
-		v.report(fullKey, "[REDACTED]")
+		v.report(fullKey, "[REDACTED]", true)
 		return
 	}
 
-	v.report(fullKey, rawValueOf(field))
+	v.report(fullKey, rawValueOf(field), false)
 }
 
 func rawValueOf(field reflect.Value) string {
@@ -447,20 +460,145 @@ func handleStructField(
 	activeTypes []reflect.Type,
 	activePtrs []uintptr,
 ) error {
-	if field.CanAddr() && v.apply {
-		ensureEmbeddedPointers(field)
-
-		if d, ok := reflect.TypeAssert[Defaulter](
-			field.Addr(),
-		); ok && v.apply &&
-			!isPromotedSetDefaults(field.Addr().Interface()) {
-			if err := callSetDefaults(d); err != nil {
-				return scopeError(at.key, err)
-			}
-		}
+	if !field.CanAddr() || !v.apply {
+		return recurseDefaults(field, at, v, inheritedSecret, activeTypes, activePtrs)
 	}
 
-	return recurseDefaults(field, at, v, inheritedSecret, activeTypes, activePtrs)
+	ensureEmbeddedPointers(field)
+
+	if err := recurseDefaults(field, at, v, inheritedSecret, activeTypes, activePtrs); err != nil {
+		return err
+	}
+
+	return setDefaults(field.Addr(), at, v, activeTypes, activePtrs)
+}
+
+func setDefaults(
+	ptr reflect.Value,
+	at scope,
+	v *visitor,
+	activeTypes []reflect.Type,
+	activePtrs []uintptr,
+) error {
+	d, ok := reflect.TypeAssert[Defaulter](ptr)
+	if !ok || isPromotedSetDefaults(ptr.Interface()) {
+		return nil
+	}
+
+	if err := callSetDefaults(d); err != nil {
+		return scopeError(at.key, err)
+	}
+
+	fill := &visitor{report: nil, apply: false, fill: true, defaulted: v.defaulted}
+
+	return recurseDefaults(ptr.Elem(), at, fill, false, activeTypes, activePtrs)
+}
+
+// adopt runs the defaults of a struct that a SetDefaults call allocated on
+// that struct itself, then puts back every field the allocating call set, so
+// those win while the fields it left zero, unexported ones included, keep the
+// nested defaults.
+func adopt(
+	field reflect.Value,
+	at scope,
+	v *visitor,
+	activeTypes []reflect.Type,
+	activePtrs []uintptr,
+) error {
+	before := make(map[pointerVisit]reflect.Value)
+	snapshot(field, before)
+
+	apply := &visitor{report: nil, apply: true, fill: false, defaulted: v.defaulted}
+	v.defaulted[visitOf(field)] = true
+	ensureEmbeddedPointers(field.Elem())
+
+	if err := recurseDefaults(field.Elem(), at, apply, false, activeTypes, activePtrs); err != nil {
+		return err
+	}
+
+	if err := setDefaults(field, at, apply, activeTypes, activePtrs); err != nil {
+		return err
+	}
+
+	restored := map[pointerVisit]bool{visitOf(field): true}
+	restoreSetFields(field.Elem(), before[visitOf(field)], before, restored)
+
+	return nil
+}
+
+// snapshot records a shallow copy of the struct ptr points to and of every
+// nested struct reachable from it through pointers.
+func snapshot(ptr reflect.Value, before map[pointerVisit]reflect.Value) {
+	if ptr.IsNil() {
+		return
+	}
+
+	if _, ok := before[visitOf(ptr)]; ok {
+		return
+	}
+
+	copied := reflect.New(ptr.Type().Elem()).Elem()
+	copied.Set(ptr.Elem())
+	before[visitOf(ptr)] = copied
+	snapshotFields(copied, before)
+}
+
+func snapshotFields(src reflect.Value, before map[pointerVisit]reflect.Value) {
+	for _, field := range src.Fields() {
+		field = settable(field)
+
+		switch {
+		case !layout.IsNestedStructType(field.Type()):
+		case field.Kind() == reflect.Struct:
+			snapshotFields(field, before)
+		case field.Kind() == reflect.Pointer && field.Type().Elem().Kind() == reflect.Struct:
+			snapshot(field, before)
+		}
+	}
+}
+
+func restoreSetFields(
+	dst reflect.Value,
+	src reflect.Value,
+	before map[pointerVisit]reflect.Value,
+	restored map[pointerVisit]bool,
+) {
+	for i := range dst.NumField() {
+		field := settable(dst.Field(i))
+		from := settable(src.Field(i))
+
+		switch {
+		case from.IsZero():
+		case !layout.IsNestedStructType(field.Type()):
+			field.Set(from)
+		case field.Kind() == reflect.Struct:
+			restoreSetFields(field, from, before, restored)
+		case field.Kind() == reflect.Pointer && field.Type().Elem().Kind() == reflect.Struct:
+			field.Set(from)
+
+			if key := visitOf(from); !restored[key] {
+				restored[key] = true
+				restoreSetFields(from.Elem(), before[key], before, restored)
+			}
+		default:
+			field.Set(from)
+		}
+	}
+}
+
+// settable makes a field of an addressable struct writable, including an
+// unexported one.
+func settable(field reflect.Value) reflect.Value {
+	if field.CanSet() {
+		return field
+	}
+
+	//nolint:gosec // the struct is addressable, so its fields are writable memory
+	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+}
+
+func visitOf(ptr reflect.Value) pointerVisit {
+	return pointerVisit{typ: ptr.Type(), pointer: ptr.Pointer()}
 }
 
 func handlePointerStructField(
@@ -492,7 +630,7 @@ func handlePointerStructField(
 			return recurseDefaults(
 				reflect.New(elemType).Elem(),
 				at,
-				&visitor{report: v.report, apply: false},
+				&visitor{report: v.report, apply: false, fill: false, defaulted: nil},
 				inheritedSecret,
 				activeTypes,
 				activePtrs,
@@ -510,20 +648,33 @@ func handlePointerStructField(
 	activePtrs = append(activePtrs, ptr)
 	defer func() { activePtrs = activePtrs[:len(activePtrs)-1] }()
 
-	if v.apply {
-		ensureEmbeddedPointers(field.Elem())
+	if v.fill && !v.defaulted[visitOf(field)] {
+		return adopt(field, at, v, activeTypes, activePtrs)
 	}
 
-	if d, ok := reflect.TypeAssert[Defaulter](
-		field,
-	); ok && v.apply &&
-		!isPromotedSetDefaults(field.Interface()) {
-		if err := callSetDefaults(d); err != nil {
-			return scopeError(at.key, err)
-		}
+	if !v.apply {
+		return recurseDefaults(field.Elem(), at, v, inheritedSecret, activeTypes, activePtrs)
 	}
 
-	return recurseDefaults(field.Elem(), at, v, inheritedSecret, activeTypes, activePtrs)
+	if v.defaulted[visitOf(field)] {
+		return nil
+	}
+
+	v.defaulted[visitOf(field)] = true
+	ensureEmbeddedPointers(field.Elem())
+
+	if err := recurseDefaults(
+		field.Elem(),
+		at,
+		v,
+		inheritedSecret,
+		activeTypes,
+		activePtrs,
+	); err != nil {
+		return err
+	}
+
+	return setDefaults(field, at, v, activeTypes, activePtrs)
 }
 
 func initNilStructPointer(
@@ -548,19 +699,21 @@ func initNilStructPointer(
 
 	newVal := reflect.New(elemType)
 	ensureEmbeddedPointers(newVal.Elem())
+	field.Set(newVal)
+	v.defaulted[visitOf(newVal)] = true
 
-	if d, ok := reflect.TypeAssert[Defaulter](
-		newVal,
-	); ok &&
-		!isPromotedSetDefaults(newVal.Interface()) {
-		if err := callSetDefaults(d); err != nil {
-			return scopeError(at.key, err)
-		}
+	if err := recurseDefaults(
+		newVal.Elem(),
+		at,
+		v,
+		inheritedSecret,
+		activeTypes,
+		activePtrs,
+	); err != nil {
+		return err
 	}
 
-	field.Set(newVal)
-
-	return recurseDefaults(field.Elem(), at, v, inheritedSecret, activeTypes, activePtrs)
+	return setDefaults(newVal, at, v, activeTypes, activePtrs)
 }
 
 // A promoted SetDefaults must not run twice: the field walk calls the embedded
