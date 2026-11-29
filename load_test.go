@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1069,6 +1071,141 @@ func TestShallowerFieldsOwnTheirKeys(t *testing.T) {
 			"loaded %+v, want the outer port from the file and the shadowed one left at its default",
 			got,
 		)
+	}
+}
+
+func TestWithDefaultsLoadLeavesTheDefaultsValueUnchanged(t *testing.T) {
+	t.Parallel()
+
+	type inner struct{ X int }
+
+	type config struct {
+		M  map[string]int
+		P  *inner
+		S  []int
+		SP []*inner
+		N  *big.Int
+	}
+
+	path := writeFile(
+		t,
+		"config.json",
+		`{"m": {"y": 2}, "p": {"x": 5}, "s": [7], "sp": [{"x": 6}], "n": 2}`,
+	)
+	defaults := config{
+		M:  map[string]int{"x": 1},
+		P:  &inner{X: 1},
+		S:  []int{1},
+		SP: []*inner{{X: 1}},
+		N:  big.NewInt(1),
+	}
+	option := strata.WithDefaults(defaults)
+
+	for range 2 {
+		cfg, err := strata.Load[config](strata.WithPath(path), strata.WithFormats("json"), option)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(cfg.M) != 2 || cfg.P.X != 5 || cfg.S[0] != 7 || cfg.SP[0].X != 6 ||
+			cfg.N.Int64() != 2 {
+			t.Fatalf("cfg = %+v, want the file values over the defaults", cfg)
+		}
+	}
+
+	if len(defaults.M) != 1 || defaults.P.X != 1 || defaults.S[0] != 1 ||
+		defaults.SP[0].X != 1 || defaults.N.Int64() != 1 {
+		t.Fatalf(
+			"Load changed the defaults: M=%v P.X=%d S=%v SP[0].X=%d N=%v",
+			defaults.M,
+			defaults.P.X,
+			defaults.S,
+			defaults.SP[0].X,
+			defaults.N,
+		)
+	}
+}
+
+func TestWithDefaultsEnvironmentLeavesTheDefaultsValueUnchanged(t *testing.T) {
+	type config struct{ N *big.Int }
+
+	defaults := config{N: big.NewInt(1)}
+
+	t.Setenv("APP_N", "2")
+
+	cfg, err := strata.Load[config](strata.WithEnvPrefix("APP_"), strata.WithDefaults(defaults))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.N.Int64() != 2 || defaults.N.Int64() != 1 {
+		t.Fatalf("loaded N = %v, defaults N = %v; want 2 and 1", cfg.N, defaults.N)
+	}
+}
+
+type privateCounter struct{ n *int }
+
+func (c privateCounter) UnmarshalText(text []byte) error {
+	n, err := strconv.Atoi(string(text))
+	if err != nil {
+		return fmt.Errorf("counter: %w", err)
+	}
+
+	*c.n = n
+
+	return nil
+}
+
+func TestWithDefaultsDecoderCannotWriteThroughPrivatePointers(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ C privateCounter }
+
+	path := writeFile(t, "config.json", `{"c": "5"}`)
+	n := 1
+	defaults := config{C: privateCounter{n: &n}}
+
+	cfg, err := strata.Load[config](
+		strata.WithPath(path),
+		strata.WithFormats("json"),
+		strata.WithDefaults(defaults),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if *cfg.C.n != 5 || n != 1 {
+		t.Fatalf("loaded %d, defaults %d; want 5 and 1", *cfg.C.n, n)
+	}
+}
+
+func TestWithDefaultsKeptSliceIsNotSharedWithDefaults(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		S    []int
+		Port int
+	}
+
+	path := writeFile(t, "config.json", `{"port": 2}`)
+	defaults := config{S: []int{1}}
+	option := strata.WithDefaults(defaults)
+
+	for range 2 {
+		cfg, err := strata.Load[config](strata.WithPath(path), strata.WithFormats("json"), option)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if cfg.Port != 2 || len(cfg.S) != 1 || cfg.S[0] != 1 {
+			t.Fatalf("cfg = %+v, want the default slice and the file port", cfg)
+		}
+
+		cfg.S[0] = 9
+	}
+
+	if defaults.S[0] != 1 {
+		t.Fatalf("writing a loaded slice changed the defaults: %v", defaults.S)
 	}
 }
 

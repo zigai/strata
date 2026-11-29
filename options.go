@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/zigai/strata/codec"
+	"github.com/zigai/strata/internal/clone"
 	"github.com/zigai/strata/internal/stream"
 )
 
@@ -161,7 +162,8 @@ func WithMaxFileSize(maxBytes int64) Option {
 // It is applied after [Defaulter.SetDefaults], so it wins wherever both set a
 // field, and every configuration file, the environment, and CLI flags rank
 // above it. The value replaces the whole struct, including values a caller
-// seeded before [LoadInto].
+// seeded before [LoadInto]. Each load starts from a deep copy of defaults, so
+// loading never changes the maps, slices, or pointed-to values it holds.
 //
 // The type argument MUST match the type passed to [Load] or [LoadInto]. A
 // mismatch fails the load with [ErrDefaultsTypeMismatch].
@@ -178,7 +180,7 @@ func WithDefaults[T any](defaults T) Option {
 				)
 			}
 
-			*ptr = defaults
+			*ptr = clone.Value(defaults)
 
 			return nil
 		}

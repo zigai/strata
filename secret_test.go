@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -271,7 +272,7 @@ func TestDefaultMetadataRedactsSecretsHeldThroughInterfaces(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if got != defaults {
+			if !reflect.DeepEqual(got, defaults) {
 				t.Fatalf("loaded defaults = %+v, want %+v", got, defaults)
 			}
 
