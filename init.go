@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 
 	"github.com/zigai/strata/codec"
 	"github.com/zigai/strata/internal/atomicfile"
@@ -24,6 +23,7 @@ var ErrFileExists = errors.New("configuration file already exists")
 type initOptions struct {
 	schemaURL string
 	overwrite bool
+	load      []Option
 }
 
 // InitOption configures [Init].
@@ -45,6 +45,15 @@ func WithOverwrite(overwrite bool) InitOption {
 	}
 }
 
+// WithLoadOptions passes the options the file is loaded with to [Init], so
+// the target's extension may name a [WithFormatAlias] alias of a built-in
+// format. Other load options are ignored.
+func WithLoadOptions(opts ...Option) InitOption {
+	return func(options *initOptions) {
+		options.load = append(options.load, opts...)
+	}
+}
+
 // Init writes T's defaults as a configuration template at targetPath. The file
 // extension selects a built-in format. Secret fields are omitted.
 // [WithSchemaURL] adds a #:schema header in TOML, a yaml-language-server
@@ -54,6 +63,7 @@ func WithOverwrite(overwrite bool) InitOption {
 // [WithOverwrite] is set. Unsupported extensions return
 // [ErrUnsupportedFormat]. A symlink is followed and the file it points to is
 // written. A replaced file keeps its permission bits; a new file uses 0o644.
+// [WithLoadOptions] lets the extension name a format alias.
 // The write is staged beside the target and renamed atomically under the same
 // writer lock as [SetAll]; a failure does not leave a partial template.
 // Per-load codecs registered with [WithCodec] do not take part in writing.
@@ -61,9 +71,15 @@ func Init[T any](targetPath string, opts ...InitOption) (err error) {
 	options := &initOptions{
 		schemaURL: "",
 		overwrite: false,
+		load:      nil,
 	}
 	for _, opt := range opts {
 		opt(options)
+	}
+
+	load := defaultLoadOptions()
+	for _, opt := range options.load {
+		opt(load)
 	}
 
 	resolvedPath, err := atomicfile.Resolve(targetPath)
@@ -82,12 +98,14 @@ func Init[T any](targetPath string, opts ...InitOption) (err error) {
 		return fmt.Errorf("apply defaults for template: %w", err)
 	}
 
-	template, err := codec.OmitSecrets(target, formatName(normalizeExt(filepath.Ext(resolvedPath))))
+	ext := load.fileFormat(resolvedPath)
+
+	template, err := codec.OmitSecrets(target, formatName(ext))
 	if err != nil {
 		return fmt.Errorf("prepare configuration template: %w", err)
 	}
 
-	data, err := formatInitData(template, filepath.Ext(resolvedPath), options.schemaURL)
+	data, err := formatInitData(template, ext, options.schemaURL)
 	if err != nil {
 		return err
 	}

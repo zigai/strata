@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -352,6 +353,21 @@ func normalizeExt(ext string) string {
 	}
 
 	return trimmed
+}
+
+func (opts *loadOptions) fileFormat(path string) string {
+	ext := normalizeExt(filepath.Ext(path))
+
+	for range len(opts.formatAliases) {
+		target, ok := opts.formatAliases[ext]
+		if !ok {
+			break
+		}
+
+		ext = target
+	}
+
+	return ext
 }
 
 func formatName(ext string) string {

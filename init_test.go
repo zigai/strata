@@ -612,3 +612,41 @@ func TestInitTemplatesLoadBackToTheDefaults(t *testing.T) {
 		}
 	}
 }
+
+type aliasTemplateConfig struct {
+	Host string
+	Port int
+}
+
+func (c *aliasTemplateConfig) SetDefaults() {
+	c.Host = "example.test"
+	c.Port = 8080
+}
+
+func TestInitWritesAFormatAliasFile(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.conf")
+	opts := []strata.Option{
+		strata.WithPath(path),
+		strata.WithFormats(".conf"),
+		strata.WithFormatAlias(".conf", "toml"),
+	}
+
+	if err := strata.Init[aliasTemplateConfig](path, strata.WithLoadOptions(opts...)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A type without defaults shows the values came from the template.
+	got, err := strata.Load[struct {
+		Host string
+		Port int
+	}](append(opts, strata.WithStrict())...)
+	if err != nil {
+		t.Fatalf("load the template as TOML: %v", err)
+	}
+
+	if got.Host != "example.test" || got.Port != 8080 {
+		t.Fatalf("loaded %+v, want the defaults written to the template", got)
+	}
+}

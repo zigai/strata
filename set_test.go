@@ -1530,8 +1530,7 @@ func TestSetAllWritesEveryChange(t *testing.T) {
 
 	if err := strata.SetAll[config](
 		path,
-		strata.Change{Key: "host", Value: "b"},
-		strata.Change{Key: portKey, Value: 2},
+		[]strata.Change{{Key: "host", Value: "b"}, {Key: portKey, Value: 2}},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1577,7 +1576,7 @@ func TestSetAllLeavesTheFileUnchangedWhenAnyChangeFails(t *testing.T) {
 
 			path := writeFile(t, "config.toml", original)
 
-			err := strata.SetAll[config](path, test.changes...)
+			err := strata.SetAll[config](path, test.changes)
 			if err == nil || test.want != nil && !errors.Is(err, test.want) {
 				t.Fatalf("SetAll error = %v, want %v", err, test.want)
 			}
@@ -1767,7 +1766,7 @@ func TestSetAllWritesEscapedKeysThatReloadExactly(t *testing.T) {
 
 			path := writeFile(t, test.name, test.document)
 
-			if err := strata.SetAll[escapedKeyConfig](path, changes...); err != nil {
+			if err := strata.SetAll[escapedKeyConfig](path, changes); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1829,5 +1828,66 @@ func TestSetRejectsMalformedKeysWithoutWriting(t *testing.T) {
 		if origin, found := meta.Where(key); found {
 			t.Errorf("Where(%q) = %+v, want a malformed key never to match", key, origin)
 		}
+	}
+}
+
+func TestSetEditsAFormatAliasFile(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Port int }
+
+	path := writeFile(t, "config.conf", "# kept\nport = 1\n")
+	opts := []strata.Option{
+		strata.WithPath(path),
+		strata.WithFormats(".conf"),
+		strata.WithFormatAlias(".conf", "toml"),
+	}
+
+	if err := strata.Set[config](path, portKey, 2, opts...); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := strata.Load[config](opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.Port != 2 || !strings.Contains(string(data), "# kept") {
+		t.Fatalf("port = %d, file = %q; want 2 with the comment kept", got.Port, data)
+	}
+}
+
+func TestSetReadsUpToTheLoadSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Port int }
+
+	path := writeFile(t, "big.toml", "# "+strings.Repeat("x", 2<<20)+"\nport = 1\n")
+	opts := []strata.Option{
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithMaxFileSize(8 << 20),
+	}
+
+	if err := strata.Set[config](path, portKey, 2, opts...); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := strata.Load[config](opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.Port != 2 {
+		t.Fatalf("port = %d, want 2", got.Port)
+	}
+
+	if err := strata.Set[config](path, portKey, 3); !errors.Is(err, strata.ErrFileTooLarge) {
+		t.Fatalf("Set without the limit = %v, want ErrFileTooLarge", err)
 	}
 }

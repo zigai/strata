@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -98,8 +97,8 @@ func SetBytes(format string, data []byte, key string, value any) ([]byte, error)
 // Set updates one key in the file at targetPath after checking that T declares
 // the key and the value can decode into its field type. It is [SetAll] with one
 // change.
-func Set[T any](targetPath string, key string, value any) error {
-	return SetAll[T](targetPath, Change{Key: key, Value: value})
+func Set[T any](targetPath string, key string, value any, opts ...Option) error {
+	return SetAll[T](targetPath, []Change{{Key: key, Value: value}}, opts...)
 }
 
 // SetAll applies changes in order to the file at targetPath as one edit: either
@@ -107,6 +106,10 @@ func Set[T any](targetPath string, key string, value any) error {
 // declared by T and each value must decode into its field type. Unknown keys
 // include a close-match suggestion. A key may address an entry of a
 // string-keyed map or an inline map. SetAll does not run ValidateWith.
+//
+// opts are the options the file is loaded with. The file extension may name a
+// [WithFormatAlias] alias of a built-in format, and [WithMaxFileSize] bounds
+// the read; other options are ignored.
 //
 // Format-specific edits preserve untouched content as described by [SetBytes].
 // A symlink is followed and the file it points to is edited. The file is staged
@@ -119,7 +122,7 @@ func Set[T any](targetPath string, key string, value any) error {
 // before reading it, so concurrent edits never overwrite each other. The lock
 // file stays in place. On platforms without file locking the write fails with
 // an error wrapping [errors.ErrUnsupported].
-func SetAll[T any](targetPath string, changes ...Change) error {
+func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 	typ := reflect.TypeFor[T]()
 	if typ.Kind() != reflect.Struct {
 		return fmt.Errorf("%w: %s", errInvalidConfigType, typ)
@@ -159,6 +162,11 @@ func SetAll[T any](targetPath string, changes ...Change) error {
 		return fmt.Errorf("set configuration: %w", err)
 	}
 
+	options := defaultLoadOptions()
+	for _, opt := range opts {
+		opt(options)
+	}
+
 	edits := make([]fileEdit, 0, len(changes))
 
 	for index, change := range changes {
@@ -182,7 +190,7 @@ func SetAll[T any](targetPath string, changes ...Change) error {
 		edits = append(edits, fileEdit{key: key, value: typed, secret: secret})
 	}
 
-	return editFile(resolvedPath, edits)
+	return editFile(resolvedPath, edits, options)
 }
 
 func (e *unknownSetKeyError) Error() string { return e.path + ": " + e.unknown.String() }
@@ -220,7 +228,7 @@ func setBytes(format string, data []byte, key jsontext.Pointer, val any) ([]byte
 	}
 }
 
-func editFile(targetPath string, edits []fileEdit) (err error) {
+func editFile(targetPath string, edits []fileEdit, opts *loadOptions) (err error) {
 	if len(edits) == 0 {
 		return nil
 	}
@@ -240,12 +248,12 @@ func editFile(targetPath string, edits []fileEdit) (err error) {
 		}
 	}()
 
-	data, mode, err := readTarget(targetPath)
+	data, mode, err := readTarget(targetPath, opts.maxFileSize)
 	if err != nil {
 		return err
 	}
 
-	ext := filepath.Ext(targetPath)
+	ext := opts.fileFormat(targetPath)
 	for _, change := range edits {
 		data, err = setBytes(ext, data, change.key, change.value)
 		if err != nil {
@@ -264,7 +272,7 @@ func editFile(targetPath string, edits []fileEdit) (err error) {
 	return nil
 }
 
-func readTarget(targetPath string) ([]byte, os.FileMode, error) {
+func readTarget(targetPath string, maxFileSize int64) ([]byte, os.FileMode, error) {
 	f, err := os.Open(targetPath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open target configuration %s: %w", targetPath, err)
@@ -276,7 +284,7 @@ func readTarget(targetPath string) ([]byte, os.FileMode, error) {
 		return nil, 0, fmt.Errorf("stat target configuration %s: %w", targetPath, err)
 	}
 
-	data, readErr := stream.ReadBounded(f, stream.DefaultMaxFileSize)
+	data, readErr := stream.ReadBounded(f, maxFileSize)
 	if closeErr := f.Close(); closeErr != nil && readErr == nil {
 		return nil, 0, fmt.Errorf("close target configuration %s: %w", targetPath, closeErr)
 	}

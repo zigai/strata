@@ -257,7 +257,7 @@ func (b *Binding[T]) Set(key string, value string) (string, error) {
 		return "", fmt.Errorf("stat %s: %w", path, err)
 	}
 
-	if err := strata.Set[T](path, key, value); err != nil {
+	if err := strata.Set[T](path, key, value, b.opts...); err != nil {
 		return "", err
 	}
 
@@ -276,7 +276,7 @@ func (b *Binding[T]) Init() (string, error) {
 		return "", fmt.Errorf("create configuration directory: %w", err)
 	}
 
-	if err := strata.Init[T](path); err != nil {
+	if err := strata.Init[T](path, strata.WithLoadOptions(b.opts...)); err != nil {
 		return "", err
 	}
 

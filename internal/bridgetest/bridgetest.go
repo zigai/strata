@@ -77,6 +77,7 @@ func Run(t *testing.T, bridge Bridge) {
 		{"FlagValueMustFitTheField", flagValueMustFitTheField},
 		{"ShowListsKeysInOrderAndWarns", showListsKeysInOrderAndWarns},
 		{"SetReportsThePathAndNeedsAFile", setReportsThePathAndNeedsAFile},
+		{"EditsUseFormatAliases", editsUseFormatAliases},
 		{"HelpShowsTheDefault", helpShowsTheDefault},
 		{"FlagSetupPanicsOnBadKeys", flagSetupPanicsOnBadKeys},
 	} {
@@ -383,6 +384,30 @@ func setReportsThePathAndNeedsAFile(t *testing.T, bridge Bridge) {
 
 	if _, statErr := os.Stat(missing); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("config set created %s", missing)
+	}
+}
+
+func editsUseFormatAliases(t *testing.T, bridge Bridge) {
+	var cfg Config
+
+	app := bridge(t, &cfg, App{
+		Options: []strata.Option{
+			strata.WithFormats(".conf"),
+			strata.WithFormatAlias(".conf", "toml"),
+		},
+		Commands: map[string][]Flag{"serve": nil},
+	})
+
+	path := mustRun(t, app, "config", "init")
+	if !strings.Contains(path, "config.conf") {
+		t.Fatalf("config init printed %q, want the alias file", path)
+	}
+
+	mustRun(t, app, "config", "set", "port", "9000")
+	mustRun(t, app, "serve")
+
+	if cfg.Port != 9000 {
+		t.Fatalf("port = %d, want 9000 from the alias file", cfg.Port)
 	}
 }
 
