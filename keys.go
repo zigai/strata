@@ -232,8 +232,9 @@ func (t *keyTree) sequence(key jsontext.Pointer) bool {
 
 // namedChild matches token against the declared keys exactly first, then
 // ignoring surrounding whitespace, case, and underscores, and returns the
-// declared spelling. Under an inline map only exact matches count, since any
-// other token is a key of that map.
+// declared spelling. A token that loosely matches several keys matches none.
+// Under an inline map only exact matches count, since any other token is a key
+// of that map.
 func (node *keyNode) namedChild(token string) (string, *keyNode) {
 	if child, found := node.children[token]; found {
 		return token, child
@@ -243,14 +244,25 @@ func (node *keyNode) namedChild(token string) (string, *keyNode) {
 		return "", nil
 	}
 
+	var (
+		matchName  string
+		matchChild *keyNode
+	)
+
 	folded := foldKey(token)
 	for name, child := range node.children {
-		if foldKey(name) == folded {
-			return name, child
+		if foldKey(name) != folded {
+			continue
 		}
+
+		if matchChild != nil {
+			return "", nil
+		}
+
+		matchName, matchChild = name, child
 	}
 
-	return "", nil
+	return matchName, matchChild
 }
 
 // canonical spells the declared struct keys in key the way the target type

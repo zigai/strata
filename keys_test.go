@@ -296,3 +296,32 @@ func TestUnknownKeyStringQuotesValues(t *testing.T) {
 		}
 	}
 }
+
+func TestWhereDoesNotGuessBetweenFoldedSpellings(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		DBHost string `toml:"db_host"`
+		Dbhost string `toml:"dbhost"`
+	}
+
+	path := writeFile(t, "config.toml", "db_host = 'one'\ndbhost = 'two'\n")
+
+	_, meta, err := strata.LoadWithMetadata[config](
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 100 {
+		if origin, ok := meta.Where("DbHost"); ok {
+			t.Fatalf("Where(DbHost) = %+v, want no match for an ambiguous spelling", origin)
+		}
+	}
+
+	if origin, ok := meta.Where("db_host"); !ok || origin.RawValue != "one" {
+		t.Fatalf("Where(db_host) = %+v, %t; want one", origin, ok)
+	}
+}

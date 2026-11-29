@@ -56,8 +56,9 @@ func NewMetadata() *Metadata {
 //
 // An exactly recorded key matches first. Otherwise each token that names a
 // declared field may differ in surrounding whitespace, letter case, and
-// underscores, so "dbHost" finds "db_host". Map and inline map entries match
-// only exactly. The boolean reports whether the key is known; a malformed key
+// underscores, so "dbHost" finds "db_host"; a token that matches several
+// fields that way matches none. Map and inline map entries match only
+// exactly. The boolean reports whether the key is known; a malformed key
 // is never known. A nil receiver returns false.
 func (m *Metadata) Where(dotted string) (Origin, bool) {
 	key, err := keypath.Parse(dotted)
