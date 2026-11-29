@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +28,34 @@ var ErrRootNotMapping = errors.New("root yaml node is not a mapping")
 
 var ErrEmptyEncodedValue = errors.New("encoded value produced an empty document")
 
+// sequenceOffsets holds where each block sequence of the source starts: one
+// under a key, from the key's column, and one written on its parent item's
+// dash line, from that dash.
+type sequenceOffsets struct {
+	underKeys map[*yaml.Node]int
+	inItems   map[*yaml.Node]int
+}
+
+type sequenceLayout struct {
+	offsets     sequenceOffsets
+	fallback    int
+	hasFallback bool
+	lines       [][]byte
+	shifts      []int
+	inserts     map[int][]lineInsert
+}
+
+// lineInsert widens the gap before column of a line by spaces.
+type lineInsert struct {
+	column int
+	spaces int
+}
+
+type textSpan struct {
+	line       int
+	start, end int
+}
+
 type scalarPosition struct {
 	InFlow bool
 	IsKey  bool
@@ -45,13 +75,13 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 		return nil, fmt.Errorf("parse yaml ast: %w", err)
 	}
 
-	if len(doc.Content) == 0 {
-		doc.Kind = yaml.DocumentNode
-		doc.Content = []*yaml.Node{
-			{
-				Kind: yaml.MappingNode,
-			},
-		}
+	newValNode, err := yamlValueNode(value)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(doc.Content) == 0 || isYAMLNull(doc.Content[0]) {
+		return updateEmptyYAML(data, &doc, parts, newValNode)
 	}
 
 	rootMapping := doc.Content[0]
@@ -59,26 +89,36 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 		return nil, ErrRootNotMapping
 	}
 
-	newValNode, err := yamlValueNode(value)
-	if err != nil {
-		return nil, err
+	indent := yamlSourceIndent(doc.Content, data)
+
+	offsets := sequenceOffsets{
+		underKeys: make(map[*yaml.Node]int),
+		inItems:   make(map[*yaml.Node]int),
 	}
+	collectSequenceOffsets(&doc, bytes.SplitAfter(data, []byte("\n")), offsets)
 
 	if err := updateMappingNode(rootMapping, parts, newValNode); err != nil {
 		return nil, err
 	}
 
-	detachMergeTags([]*yaml.Node{&doc})
+	encoded, err := encodeYAMLDocument(&doc, indent)
+	if err != nil {
+		return nil, err
+	}
 
-	indent := yamlSourceIndent(doc.Content, data)
-	settleScalarStyles(&doc, indent)
+	return withLineEndings(restoreSequenceIndent(encoded, &doc, offsets), data), nil
+}
+
+func encodeYAMLDocument(doc *yaml.Node, indent int) ([]byte, error) {
+	detachMergeTags([]*yaml.Node{doc})
+	settleScalarStyles(doc, indent)
 
 	var buf bytes.Buffer
 
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(indent)
 
-	if err := enc.Encode(&doc); err != nil {
+	if err := enc.Encode(doc); err != nil {
 		return nil, fmt.Errorf("encode updated yaml: %w", err)
 	}
 
@@ -88,6 +128,472 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 	}
 
 	return buf.Bytes(), nil
+}
+
+func isYAMLNull(node *yaml.Node) bool {
+	return node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null"
+}
+
+func updateEmptyYAML(
+	data []byte,
+	doc *yaml.Node,
+	parts []string,
+	newVal *yaml.Node,
+) ([]byte, error) {
+	mapping := &yaml.Node{Kind: yaml.MappingNode}
+	if err := updateMappingNode(mapping, parts, newVal); err != nil {
+		return nil, err
+	}
+
+	encoded, err := encodeYAMLDocument(
+		&yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{mapping}},
+		defaultYAMLIndent,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// The parser drops the comments of a document without content, so the new
+	// keys are appended to the original text instead.
+	if prefix, ok := withoutNullRoot(data, doc); ok {
+		updated := insertBeforeDocumentEnd(prefix, withLineEndings(encoded, data))
+		if sameYAML(updated, encoded) {
+			return updated, nil
+		}
+	}
+
+	if len(doc.Content) == 0 {
+		return withLineEndings(encoded, data), nil
+	}
+
+	null := doc.Content[0]
+	mapping.HeadComment = joinComments(null.HeadComment, null.LineComment)
+	mapping.FootComment = null.FootComment
+	doc.Content[0] = mapping
+
+	hasStart, hasEnd := documentMarkers(data)
+
+	// The encoder writes neither marker, and a foot comment belongs after "...".
+	foot := doc.FootComment
+	if hasEnd {
+		doc.FootComment = ""
+	}
+
+	encoded, err = encodeYAMLDocument(doc, defaultYAMLIndent)
+	if err != nil {
+		return nil, err
+	}
+
+	if hasStart {
+		encoded = slices.Concat([]byte("---\n"), encoded)
+	}
+
+	if hasEnd {
+		encoded = append(encoded, "...\n"...)
+		if foot != "" {
+			encoded = append(encoded, foot+"\n"...)
+		}
+	}
+
+	return withLineEndings(encoded, data), nil
+}
+
+func documentMarkers(data []byte) (bool, bool) {
+	start, end := false, false
+
+	for line := range bytes.SplitAfterSeq(data, []byte("\n")) {
+		start = start || isMarkerLine(line, "---")
+		end = end || isMarkerLine(line, "...")
+	}
+
+	return start, end
+}
+
+func isMarkerLine(line []byte, marker string) bool {
+	rest, ok := bytes.CutPrefix(line, []byte(marker))
+
+	return ok && (len(rest) == 0 || strings.ContainsRune(" \t\r\n", rune(rest[0])))
+}
+
+// insertBeforeDocumentEnd places keys ahead of a "..." marker, which would
+// otherwise end the document before them.
+func insertBeforeDocumentEnd(text []byte, keys []byte) []byte {
+	offset := 0
+
+	for line := range bytes.SplitAfterSeq(text, []byte("\n")) {
+		if isMarkerLine(line, "...") {
+			return slices.Concat(text[:offset], keys, text[offset:])
+		}
+
+		offset += len(line)
+	}
+
+	return slices.Concat(text, keys)
+}
+
+func joinComments(comments ...string) string {
+	var kept []string
+
+	for _, comment := range comments {
+		if comment != "" {
+			kept = append(kept, comment)
+		}
+	}
+
+	return strings.Join(kept, "\n")
+}
+
+func withoutNullRoot(data []byte, doc *yaml.Node) ([]byte, bool) {
+	text := slices.Clone(data)
+
+	if len(doc.Content) > 0 && hasText(doc.Content[0]) {
+		var ok bool
+		if text, ok = removeScalar(data, doc.Content[0]); !ok {
+			return nil, false
+		}
+	}
+
+	if len(bytes.TrimSpace(text)) == 0 {
+		return nil, true
+	}
+
+	if !bytes.HasSuffix(text, []byte("\n")) {
+		text = append(text, lineEnding(data)...)
+	}
+
+	return text, true
+}
+
+func hasText(scalar *yaml.Node) bool {
+	return scalar.Value != "" || scalar.Anchor != "" || scalar.Style&yaml.TaggedStyle != 0
+}
+
+// removeScalar removes a scalar with its anchor and tag, which may sit on the
+// lines before its value. Comments between them stay.
+func removeScalar(data []byte, scalar *yaml.Node) ([]byte, bool) {
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	if scalar.Line < 1 || scalar.Line > len(lines) ||
+		scalar.Column < 1 || scalar.Column > len(lines[scalar.Line-1])+1 {
+		return nil, false
+	}
+
+	at := textSpan{line: scalar.Line - 1, start: scalar.Column - 1, end: scalar.Column - 1}
+
+	var spans []textSpan
+
+	for at.end < len(lines[at.line]) && strings.IndexByte("&!", lines[at.line][at.end]) >= 0 {
+		line := lines[at.line]
+
+		length := bytes.IndexAny(line[at.end:], " \t\r\n")
+		if length < 0 {
+			length = len(line) - at.end
+		}
+
+		spans = append(spans, textSpan{line: at.line, start: at.end, end: at.end + length})
+
+		at = skipSeparation(lines, at.line, at.end+length)
+	}
+
+	if !bytes.HasPrefix(lines[at.line][at.end:], []byte(scalar.Value)) {
+		return nil, false
+	}
+
+	spans = append(spans, textSpan{line: at.line, start: at.end, end: at.end + len(scalar.Value)})
+
+	for _, span := range slices.Backward(spans) {
+		lines[span.line] = removeSpan(lines[span.line], span.start, span.end)
+	}
+
+	return bytes.Join(lines, nil), true
+}
+
+// skipSeparation moves past the blanks, line breaks, and comments that may
+// separate a node's properties from its value.
+func skipSeparation(lines [][]byte, line int, column int) textSpan {
+	for line < len(lines) {
+		text := lines[line]
+
+		switch {
+		case column >= len(text) || text[column] == '\r' || text[column] == '\n' ||
+			text[column] == '#':
+			line, column = line+1, 0
+		case text[column] == ' ' || text[column] == '\t':
+			column++
+		default:
+			return textSpan{line: line, start: column, end: column}
+		}
+	}
+
+	last := len(lines) - 1
+
+	return textSpan{line: last, start: len(lines[last]), end: len(lines[last])}
+}
+
+func removeSpan(line []byte, start int, end int) []byte {
+	before := bytes.TrimRight(line[:start], " \t")
+	after := bytes.TrimLeft(line[end:], " \t")
+
+	joined := slices.Concat(before, after)
+	if len(before) > 0 && len(bytes.TrimRight(after, "\r\n")) > 0 {
+		joined = slices.Concat(before, []byte(" "), after)
+	}
+
+	if len(bytes.TrimSpace(joined)) == 0 {
+		return nil
+	}
+
+	return joined
+}
+
+func sameYAML(updated []byte, want []byte) bool {
+	if ensureSingleYAMLDocument(updated) != nil {
+		return false
+	}
+
+	var got, expected any
+	if yaml.Unmarshal(updated, &got) != nil || yaml.Unmarshal(want, &expected) != nil {
+		return false
+	}
+
+	return reflect.DeepEqual(got, expected)
+}
+
+func lineEnding(data []byte) []byte {
+	if bytes.Contains(data, []byte("\r\n")) {
+		return []byte("\r\n")
+	}
+
+	return []byte("\n")
+}
+
+func withLineEndings(encoded []byte, source []byte) []byte {
+	if !bytes.Contains(source, []byte("\r\n")) {
+		return encoded
+	}
+
+	// No scalar value depends on the line break style.
+	return bytes.ReplaceAll(encoded, []byte("\n"), []byte("\r\n"))
+}
+
+func restoreSequenceIndent(encoded []byte, doc *yaml.Node, offsets sequenceOffsets) []byte {
+	// The encoder indents every block sequence under a key by the mapping step,
+	// and one on an item's dash line by a single space. Each one moves back to
+	// its offset in the source, and a new one under a key to the offset most of
+	// the source uses.
+	var out yaml.Node
+	if yaml.Unmarshal(encoded, &out) != nil {
+		return encoded
+	}
+
+	counts := make(map[int]int)
+	for _, offset := range offsets.underKeys {
+		counts[offset]++
+	}
+
+	fallback, hasFallback := mostCommon(counts)
+	lines := bytes.SplitAfter(encoded, []byte("\n"))
+	layout := sequenceLayout{
+		offsets:     offsets,
+		fallback:    fallback,
+		hasFallback: hasFallback,
+		lines:       lines,
+		shifts:      make([]int, len(lines)+1),
+		inserts:     make(map[int][]lineInsert),
+	}
+	layout.walk(doc, &out, len(layout.lines))
+
+	restored, ok := layout.apply()
+	if !ok || !sameYAML(restored, encoded) {
+		return encoded
+	}
+
+	return restored
+}
+
+func collectSequenceOffsets(node *yaml.Node, source [][]byte, offsets sequenceOffsets) {
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, value := node.Content[i], node.Content[i+1]
+			// A sequence's own position is its first dash; its first item may be
+			// an inner sequence that starts further right.
+			if isBlockSequence(value) && value.Line > key.Line {
+				offsets.underKeys[value] = value.Column - key.Column
+			}
+		}
+	}
+
+	if isBlockSequence(node) {
+		for _, item := range node.Content {
+			if isBlockSequence(item) && onDashLine(source, item, node.Column) {
+				offsets.inItems[item] = item.Column - node.Column
+			}
+		}
+	}
+
+	for _, child := range node.Content {
+		collectSequenceOffsets(child, source, offsets)
+	}
+}
+
+// onDashLine reports whether item starts on the line of the dash, at column,
+// that introduces it.
+func onDashLine(source [][]byte, item *yaml.Node, column int) bool {
+	if item.Line < 1 || item.Line > len(source) {
+		return false
+	}
+
+	line := source[item.Line-1]
+
+	return column < item.Column && column <= len(line) && line[column-1] == '-' &&
+		len(bytes.Trim(line[column:item.Column-1], " ")) == 0
+}
+
+func isBlockSequence(node *yaml.Node) bool {
+	return node.Kind == yaml.SequenceNode && node.Style&yaml.FlowStyle == 0 && len(node.Content) > 0
+}
+
+func mostCommon(counts map[int]int) (int, bool) {
+	best, bestCount := 0, 0
+
+	for value, count := range counts {
+		if count > bestCount || count == bestCount && value < best {
+			best, bestCount = value, count
+		}
+	}
+
+	return best, bestCount > 0
+}
+
+func (l *sequenceLayout) walk(node *yaml.Node, out *yaml.Node, end int) {
+	if node.Kind != out.Kind || len(node.Content) != len(out.Content) {
+		return
+	}
+
+	step := 1
+	if node.Kind == yaml.MappingNode {
+		step = 2
+	}
+
+	for i := 0; i < len(node.Content); i += step {
+		childEnd := end
+		if i+step < len(out.Content) {
+			childEnd = out.Content[i+step].Line - 1
+		}
+
+		if node.Kind == yaml.MappingNode {
+			l.entry(node.Content[i+1], out.Content[i], out.Content[i+1], childEnd)
+			l.walk(node.Content[i+1], out.Content[i+1], childEnd)
+		} else {
+			l.item(node, node.Content[i], out, out.Content[i], childEnd)
+			l.walk(node.Content[i], out.Content[i], childEnd)
+		}
+	}
+}
+
+func (l *sequenceLayout) item(
+	sequence *yaml.Node,
+	item *yaml.Node,
+	outSequence *yaml.Node,
+	outItem *yaml.Node,
+	end int,
+) {
+	want, ok := l.offsets.inItems[item]
+	if !ok || !isBlockSequence(sequence) || !isBlockSequence(outItem) ||
+		!onDashLine(l.lines, outItem, outSequence.Column) {
+		return
+	}
+
+	// The encoder writes the narrowest gap, so the source's is never narrower.
+	shift := want - (outItem.Column - outSequence.Column)
+	if shift <= 0 {
+		return
+	}
+
+	l.inserts[outItem.Line] = append(
+		l.inserts[outItem.Line],
+		lineInsert{column: outItem.Column, spaces: shift},
+	)
+
+	// The item's further lines are indented past the dash that introduces it.
+	for line := outItem.Line + 1; line <= end && line <= len(l.lines); line++ {
+		if leadingSpaces(l.lines[line-1]) > outSequence.Column-1 {
+			l.shifts[line] += shift
+		}
+	}
+}
+
+func (l *sequenceLayout) entry(value *yaml.Node, outKey *yaml.Node, outValue *yaml.Node, end int) {
+	want, ok := l.offsets.underKeys[value]
+	if !ok {
+		want, ok = l.fallback, l.hasFallback
+	}
+
+	if !ok || !isBlockSequence(outValue) || outValue.Line <= outKey.Line {
+		return
+	}
+
+	shift := want - (outValue.Column - outKey.Column)
+
+	if shift == 0 {
+		return
+	}
+
+	// Only lines indented past the key belong to its value; a comment at the
+	// key's column heads the next key.
+	for line := outValue.Line; line <= end && line <= len(l.lines); line++ {
+		if leadingSpaces(l.lines[line-1]) > outKey.Column-1 {
+			l.shifts[line] += shift
+		}
+	}
+}
+
+func (l *sequenceLayout) apply() ([]byte, bool) {
+	shifted := make([][]byte, len(l.lines))
+
+	for index, line := range l.lines {
+		line, ok := insertSpaces(line, l.inserts[index+1])
+		if !ok {
+			return nil, false
+		}
+
+		shift := l.shifts[index+1]
+
+		switch {
+		case shift == 0 || len(bytes.TrimSpace(line)) == 0:
+			shifted[index] = line
+		case shift > 0:
+			shifted[index] = slices.Concat(bytes.Repeat([]byte(" "), shift), line)
+		case leadingSpaces(line) >= -shift:
+			shifted[index] = line[-shift:]
+		default:
+			return nil, false
+		}
+	}
+
+	return bytes.Join(shifted, nil), true
+}
+
+// insertSpaces applies inserts from the rightmost column, so each column still
+// refers to the line as encoded.
+func insertSpaces(line []byte, inserts []lineInsert) ([]byte, bool) {
+	sorted := slices.SortedFunc(slices.Values(inserts), func(a, b lineInsert) int {
+		return b.column - a.column
+	})
+
+	for _, insert := range sorted {
+		at := insert.column - 1
+		if at > len(line) {
+			return nil, false
+		}
+
+		line = slices.Concat(line[:at], bytes.Repeat([]byte(" "), insert.spaces), line[at:])
+	}
+
+	return line, true
+}
+
+func leadingSpaces(line []byte) int {
+	return len(line) - len(bytes.TrimLeft(line, " "))
 }
 
 func yamlSourceIndent(content []*yaml.Node, data []byte) int {

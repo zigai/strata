@@ -1928,6 +1928,47 @@ func TestSetEditErrorNamesTheDottedKey(t *testing.T) {
 	}
 }
 
+func TestSetBytesYAMLChangesOnlyTheEditedLine(t *testing.T) {
+	t.Parallel()
+
+	for _, in := range []string{
+		"items:\n- a\n- b\nport: 1\n",
+		"items:\n    - a\n    - b\nport: 1\n",
+		"items:\r\n- a\r\nport: 1\r\n",
+	} {
+		got, err := strata.SetBytes(".yaml", []byte(in), portKey, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if want := strings.Replace(in, "port: 1", "port: 2", 1); string(got) != want {
+			t.Errorf("SetBytes(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSetBytesYAMLEditsEmptyDocuments(t *testing.T) {
+	t.Parallel()
+
+	got, err := strata.SetBytes("yaml", []byte("# header\n# port: 80\n"), "a", 1)
+	if err != nil || string(got) != "# header\n# port: 80\na: 1\n" {
+		t.Errorf("comment-only file: %q, %v", got, err)
+	}
+
+	for in, want := range map[string]string{
+		"---\n":                  "---\na: 1\n",
+		"null\n":                 "a: 1\n",
+		"~\n":                    "a: 1\n",
+		"# header\n---\n":        "# header\n---\na: 1\n",
+		"---\nnull # why\n...\n": "---\n# why\na: 1\n...\n",
+	} {
+		got, err := strata.SetBytes(".yaml", []byte(in), "a", 1)
+		if err != nil || string(got) != want {
+			t.Errorf("SetBytes(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
 type csvPointerInts []*int
 
 func (c csvPointerInts) MarshalJSON() ([]byte, error) {

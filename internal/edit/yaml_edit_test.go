@@ -288,3 +288,145 @@ production:
 		)
 	}
 }
+
+func TestUpdateYAMLKeepsSequenceLayoutAndLineEndings(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name string
+		in   string
+		key  []string
+		want string
+	}{
+		{
+			name: "compact sequence",
+			in:   "items:\n- a\n- b\nport: 1\n",
+			key:  []string{"port"},
+			want: "items:\n- a\n- b\nport: 2\n",
+		},
+		{
+			name: "sequence deeper than the mapping step",
+			in:   "items:\n    - a\n    - b\nport: 1\n",
+			key:  []string{"port"},
+			want: "items:\n    - a\n    - b\nport: 2\n",
+		},
+		{
+			name: "nested sequences and comments",
+			in:   "outer:\n- inner:\n  - x\n  # foot\n- other:\n    deep:\n    - 1\n# head\nport: 1\n",
+			key:  []string{"port"},
+			want: "outer:\n- inner:\n  - x\n  # foot\n- other:\n    deep:\n    - 1\n# head\nport: 2\n",
+		},
+		{
+			name: "block scalar item",
+			in:   "items:\n- |\n  literal\n   text\nport: 1\n",
+			key:  []string{"port"},
+			want: "items:\n- |\n  literal\n   text\nport: 2\n",
+		},
+		{
+			name: "sequence of sequences",
+			in:   "items:\n-     - a\n      - b\nport: 1\n",
+			key:  []string{"port"},
+			want: "items:\n-     - a\n      - b\nport: 2\n",
+		},
+		{
+			name: "sequences nested on one dash line",
+			in:   "items:\n-   -    - a\n         - b\n    - c\n-  - d\nport: 1\n",
+			key:  []string{"port"},
+			want: "items:\n-   -    - a\n         - b\n    - c\n-  - d\nport: 2\n",
+		},
+		{
+			name: "compact sequence of sequences under a wide step",
+			in:   "root:\n    items:\n    - - a\n      - b\n    port: 1\n",
+			key:  []string{"root", "port"},
+			want: "root:\n    items:\n    - - a\n      - b\n    port: 2\n",
+		},
+		{
+			name: "indented sequence of sequences",
+			in:   "items:\n  - - a\n    - b\n  - - c\nport: 1\n",
+			key:  []string{"port"},
+			want: "items:\n  - - a\n    - b\n  - - c\nport: 2\n",
+		},
+		{
+			name: "CRLF",
+			in:   "a: 1\r\nlist:\r\n- b\r\n",
+			key:  []string{"a"},
+			want: "a: 2\r\nlist:\r\n- b\r\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := edit.UpdateYAML([]byte(test.in), test.key, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if string(got) != test.want {
+				t.Fatalf("UpdateYAML(%q) = %q, want %q", test.in, got, test.want)
+			}
+		})
+	}
+}
+
+func TestUpdateYAMLWritesNewSequencesInTheSourceLayout(t *testing.T) {
+	t.Parallel()
+
+	got, err := edit.UpdateYAML([]byte("items:\n- a\n"), []string{"more"}, []string{"b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := "items:\n- a\nmore:\n- b\n"; string(got) != want {
+		t.Fatalf("UpdateYAML = %q, want %q", got, want)
+	}
+}
+
+func TestUpdateYAMLOfAnEmptyDocumentKeepsItsText(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct{ in, want string }{
+		{"", "a: 1\n"},
+		{"# header\n# port: 80\n", "# header\n# port: 80\na: 1\n"},
+		{"---\n", "---\na: 1\n"},
+		{"null\n", "a: 1\n"},
+		{"~\n", "a: 1\n"},
+		{"# header\n---\n", "# header\n---\na: 1\n"},
+		{"--- null # why\n", "--- # why\na: 1\n"},
+		{"# header\r\n", "# header\r\na: 1\r\n"},
+		{"---\nnull\n...\n", "---\na: 1\n...\n"},
+		{"---\n# body\n...\n# after\n", "---\n# body\na: 1\n...\n# after\n"},
+		{"---\n# kept\n&anchor null\n...\n", "---\n# kept\na: 1\n...\n"},
+		{"--- # why\n!!null &anchor ~\n...\n# after\n", "--- # why\na: 1\n...\n# after\n"},
+		{"# head\n--- &anchor\n", "# head\n---\na: 1\n"},
+		{"---\n&anchor # why\n# kept\nnull # line\n# foot\n...\n", "---\n# why\n# kept\n# line\n# foot\na: 1\n...\n"},
+	} {
+		got, err := edit.UpdateYAML([]byte(test.in), []string{"a"}, 1)
+		if err != nil {
+			t.Errorf("UpdateYAML(%q): %v", test.in, err)
+			continue
+		}
+
+		if string(got) != test.want {
+			t.Errorf("UpdateYAML(%q) = %q, want %q", test.in, got, test.want)
+		}
+	}
+}
+
+func TestUpdateYAMLOfANullRootThatTextCannotKeep(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct{ in, want string }{
+		{"# kept\n!!null ''\n", "# kept\na: 1\n"},
+		{"---\n# kept\n!!null ''\n...\n# after\n", "---\n# kept\na: 1\n...\n# after\n"},
+	} {
+		got, err := edit.UpdateYAML([]byte(test.in), []string{"a"}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if string(got) != test.want {
+			t.Errorf("UpdateYAML(%q) = %q, want %q with the comments and markers kept",
+				test.in, got, test.want)
+		}
+	}
+}

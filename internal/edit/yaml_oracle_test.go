@@ -51,11 +51,12 @@ func decodeYAMLDocument(data []byte) (map[string]any, bool) {
 		return nil, false
 	}
 
-	// A document with no node at all is an empty mapping; a null or tagged
-	// empty root is a value that is not a mapping.
+	// A document with no node at all or a null root is an empty mapping; any
+	// other empty root is a value that is not a mapping.
 	if doc == nil {
 		var node yaml.Node
-		if yaml.Unmarshal(data, &node) != nil || len(node.Content) != 0 {
+		if yaml.Unmarshal(data, &node) != nil ||
+			len(node.Content) != 0 && node.Content[0].ShortTag() != "!!null" {
 			return nil, false
 		}
 
@@ -232,6 +233,15 @@ func FuzzUpdateYAML(f *testing.F) {
 		{"server: {timeout: , port: 1}\n", portKey},
 		{"motd: |\n\n  Welcome\n  to the server\nport: 1\n", portKey},
 		{"about: >\n  Folded text\n    indented line\nport: 1\n", portKey},
+		{"items:\n- a\n- b\nport: 1\n", portKey},
+		{"items:\n    - a\n    - b\nport: 1\n", "items.x"},
+		{"outer:\n- inner:\n  - x\n- other:\n    deep:\n    - 1\nport: 1\n", portKey},
+		{"a: 1\r\nb:\r\n- c\r\n", "a"},
+		{"# header\n# port: 80\n", "a.b"},
+		{"# header\n---\nnull # trailing\n", "a"},
+		{"~\n", "a"},
+		{"---\nnull\n...\n", "a"},
+		{"items:\n-     - a\n      - b\nport: 1\n", portKey},
 	} {
 		f.Add(seed.doc, seed.key, int64(42), "", true)
 		f.Add(seed.doc, seed.key, int64(0), "new value", false)
@@ -306,9 +316,10 @@ func yamlPathThroughValue(doc map[string]any, path []string) bool {
 func singleYAMLDocument(doc string) bool {
 	dec := yaml.NewDecoder(strings.NewReader(doc))
 
+	// A document of only comments decodes to no node at all.
 	var first, second yaml.Node
-	if dec.Decode(&first) != nil {
-		return doc == "" || strings.TrimSpace(doc) == ""
+	if err := dec.Decode(&first); err != nil {
+		return errors.Is(err, io.EOF)
 	}
 
 	return errors.Is(dec.Decode(&second), io.EOF)
