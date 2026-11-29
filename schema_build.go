@@ -2,7 +2,9 @@ package strata
 
 import (
 	"encoding"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +54,7 @@ type schemaBuilder struct {
 	names       map[reflect.Type]string
 	taken       map[string]reflect.Type
 	standIns    map[reflect.Type]schemaStandIn
+	hoisted     map[reflect.Type]map[string]string
 }
 
 type schemaStandIn struct {
@@ -76,6 +79,7 @@ func newSchemaBuilder(comments map[string]string) *schemaBuilder {
 		names:       make(map[reflect.Type]string),
 		taken:       make(map[string]reflect.Type),
 		standIns:    make(map[reflect.Type]schemaStandIn),
+		hoisted:     make(map[reflect.Type]map[string]string),
 	}
 
 	b.reflector = &jsonschema.Reflector{
@@ -107,6 +111,10 @@ func (b *schemaBuilder) root(typ reflect.Type) *jsonschema.Schema {
 		schema.Version = jsonschema.Version
 		schema.ID = jsonschema.ID("https://" + base.PkgPath()).Add(layout.ToSnakeCase(base.Name()))
 
+		if len(b.definitions) > 0 {
+			schema.Definitions = b.definitions
+		}
+
 		return schema
 	}
 
@@ -131,6 +139,8 @@ func (b *schemaBuilder) mapType(typ reflect.Type) *jsonschema.Schema {
 	}
 
 	if own := ownSchema(typ); own != nil {
+		b.hoistDefinitions(own, typ)
+
 		return own
 	}
 
@@ -140,6 +150,10 @@ func (b *schemaBuilder) mapType(typ reflect.Type) *jsonschema.Schema {
 
 	if decodesFromText(typ) {
 		return &jsonschema.Schema{Type: "string"}
+	}
+
+	if typ.Kind() == reflect.Map && isSignedInt(typ.Key().Kind()) && !decodesFromText(typ.Key()) {
+		return b.signedKeyMap(typ)
 	}
 
 	if !layout.IsNestedStructType(typ) {
@@ -159,6 +173,112 @@ func (b *schemaBuilder) mapType(typ reflect.Type) *jsonschema.Schema {
 	}
 
 	return &jsonschema.Schema{Ref: "#/$defs/" + name}
+}
+
+// The reflector's own pattern for integer keys rejects signed ones, which
+// loading accepts. A mapped type skips the reflector's extension hook, so it
+// runs here.
+func (b *schemaBuilder) signedKeyMap(typ reflect.Type) *jsonschema.Schema {
+	elem := b.reflector.ReflectFromType(typ.Elem())
+	elem.Version = ""
+	elem.ID = ""
+
+	schema := &jsonschema.Schema{
+		Type:                 "object",
+		PatternProperties:    map[string]*jsonschema.Schema{"^[+-]?[0-9]+$": elem},
+		AdditionalProperties: jsonschema.FalseSchema,
+	}
+
+	if extender, ok := reflect.TypeAssert[schemaExtender](reflect.New(typ)); ok {
+		extender.JSONSchemaExtend(schema)
+	}
+
+	return schema
+}
+
+// hoistDefinitions moves the definitions of the schema that owner describes
+// itself to the root, where its "#/$defs/" references point. A name another
+// definition holds is qualified with owner's name, and the references are
+// renamed to it. Each owner's definitions are hoisted once.
+func (b *schemaBuilder) hoistDefinitions(schema *jsonschema.Schema, owner reflect.Type) {
+	defs := schema.Definitions
+	schema.Definitions = nil
+
+	renames, hoisted := b.hoisted[owner]
+	if !hoisted {
+		renames = make(map[string]string)
+
+		for _, name := range slices.Sorted(maps.Keys(defs)) {
+			renamed := name
+			if _, taken := b.definitions[name]; taken {
+				renamed = b.definitionName(owner) + "." + name
+			}
+
+			renames[name] = renamed
+			b.definitions[renamed] = defs[name]
+			// A struct type of the same name is qualified instead of reusing it.
+			b.taken[renamed] = nil
+		}
+
+		b.hoisted[owner] = renames
+	}
+
+	seen := make(map[*jsonschema.Schema]bool)
+
+	renameReferences(schema, renames, seen)
+
+	for _, def := range defs {
+		renameReferences(def, renames, seen)
+	}
+}
+
+func renameReferences(
+	schema *jsonschema.Schema,
+	renames map[string]string,
+	seen map[*jsonschema.Schema]bool,
+) {
+	if schema == nil || seen[schema] {
+		return
+	}
+
+	seen[schema] = true
+
+	if pointer, ok := strings.CutPrefix(schema.Ref, "#/$defs/"); ok {
+		name, _, _ := strings.Cut(pointer, "/")
+		if renamed, found := renames[name]; found {
+			schema.Ref = "#/$defs/" + renamed + strings.TrimPrefix(pointer, name)
+		}
+	}
+
+	for _, sub := range subschemas(schema) {
+		renameReferences(sub, renames, seen)
+	}
+}
+
+func subschemas(schema *jsonschema.Schema) []*jsonschema.Schema {
+	subs := []*jsonschema.Schema{
+		schema.Not, schema.If, schema.Then, schema.Else, schema.Items, schema.Contains,
+		schema.AdditionalProperties, schema.PropertyNames, schema.ContentSchema,
+	}
+	subs = append(subs, schema.AllOf...)
+	subs = append(subs, schema.AnyOf...)
+	subs = append(subs, schema.OneOf...)
+	subs = append(subs, schema.PrefixItems...)
+	subs = slices.AppendSeq(subs, maps.Values(schema.DependentSchemas))
+	subs = slices.AppendSeq(subs, maps.Values(schema.PatternProperties))
+	subs = slices.AppendSeq(subs, maps.Values(schema.Definitions))
+
+	if schema.Properties != nil {
+		for pair := schema.Properties.Oldest(); pair != nil; pair = pair.Next() {
+			subs = append(subs, pair.Value)
+		}
+	}
+
+	return subs
+}
+
+func isSignedInt(kind reflect.Kind) bool {
+	return kind >= reflect.Int && kind <= reflect.Int64
 }
 
 func (b *schemaBuilder) structSchema(typ reflect.Type) *jsonschema.Schema {

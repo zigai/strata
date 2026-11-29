@@ -2,6 +2,7 @@ package strata_test
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -698,5 +700,153 @@ func TestSchemaHonorsPropertyHooksOnTheDeclaringType(t *testing.T) {
 	)
 	if _, ok := payload["port"]; !ok {
 		t.Errorf("schemaPayload properties = %v, want the port key", payload)
+	}
+}
+
+func TestSchemaKeyPatternAcceptsEveryLoadableIntegerKey(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ M map[int]string }
+
+	path := writeFile(t, "config.json", `{"m": {"+1": "a", "-1": "b"}}`)
+
+	loaded, err := strata.Load[config](strata.WithPath(path), strata.WithFormats("json"))
+	if err != nil || loaded.M[1] != "a" || loaded.M[-1] != "b" {
+		t.Fatalf("load signed keys = %v, %v; want map[-1:b 1:a]", loaded.M, err)
+	}
+
+	data, err := strata.Schema[config]()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var schema struct {
+		Properties map[string]struct {
+			Patterns map[string]jsontext.Value `json:"patternProperties"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+
+	patterns := schema.Properties["m"].Patterns
+	if len(patterns) == 0 {
+		t.Fatalf("no key pattern for m: %s", data)
+	}
+
+	for pattern := range patterns {
+		for key, want := range map[string]bool{
+			"-1":  true,
+			"+1":  true,
+			"0":   true,
+			"42":  true,
+			"x":   false,
+			"1.5": false,
+			"+-1": false,
+		} {
+			if matched, _ := regexp.MatchString(pattern, key); matched != want {
+				t.Errorf("pattern %q matches %q = %t, want %t", pattern, key, matched, want)
+			}
+		}
+	}
+}
+
+type extendedSignedMap map[int]string
+
+func (extendedSignedMap) JSONSchemaExtend(schema *jsonschema.Schema) {
+	minimum := uint64(1)
+	schema.MinProperties = &minimum
+}
+
+func TestSchemaExtendsASignedKeyMap(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ M extendedSignedMap }
+
+	data, err := strata.Schema[config]()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var schema struct {
+		Properties map[string]struct {
+			MinProperties *int `json:"minProperties"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := schema.Properties["m"].MinProperties; got == nil || *got != 1 {
+		t.Fatalf("m has minProperties %v, want 1 from JSONSchemaExtend: %s", got, data)
+	}
+}
+
+type definedValue string
+
+func (definedValue) JSONSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Ref: "#/$defs/value",
+		Definitions: jsonschema.Definitions{
+			"value": {Type: "string", MinLength: new(uint64(1))},
+		},
+	}
+}
+
+type otherDefinedValue int
+
+func (otherDefinedValue) JSONSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Ref:         "#/$defs/value",
+		Definitions: jsonschema.Definitions{"value": {Type: "integer"}},
+	}
+}
+
+func TestSchemaKeepsDefinitionsOfSelfDescribedTypes(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Name   definedValue
+		Names  map[int]definedValue
+		Counts map[int]otherDefinedValue
+	}
+
+	data, err := strata.Schema[config]()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var schema struct {
+		Defs       map[string]map[string]any `json:"$defs"`
+		Properties map[string]struct {
+			Ref      string `json:"$ref"`
+			Patterns map[string]struct {
+				Ref string `json:"$ref"`
+			} `json:"patternProperties"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+
+	types := make(map[string]any)
+
+	for _, key := range []string{"names", "counts"} {
+		for _, elem := range schema.Properties[key].Patterns {
+			name, ok := strings.CutPrefix(elem.Ref, "#/$defs/")
+			if def, found := schema.Defs[name]; !ok || !found {
+				t.Fatalf("%s element $ref %q does not resolve: %s", key, elem.Ref, data)
+			} else {
+				types[key] = def["type"]
+			}
+		}
+	}
+
+	if ref := schema.Properties["name"].Ref; ref != schema.Properties["names"].Patterns["^[+-]?[0-9]+$"].Ref {
+		t.Fatalf("name $ref = %q, want the definition the names elements use: %s", ref, data)
+	}
+
+	if types["names"] != "string" || types["counts"] != "integer" {
+		t.Fatalf("element definitions = %v, want string and integer: %s", types, data)
 	}
 }
