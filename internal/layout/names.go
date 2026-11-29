@@ -102,11 +102,12 @@ func IsSecret(f reflect.StructField) bool {
 	for _, tagName := range secretTags {
 		tag := f.Tag.Get(tagName)
 
-		if !strings.Contains(tag, secretDirective) {
+		_, options, found := strings.Cut(tag, ",")
+		if !found || !strings.Contains(options, secretDirective) {
 			continue
 		}
 
-		for opt := range strings.SplitSeq(tag, ",") {
+		for opt := range strings.SplitSeq(options, ",") {
 			if strings.TrimSpace(opt) == secretDirective {
 				return true
 			}

@@ -772,3 +772,29 @@ func TestSecretMapEntriesWithEscapedKeysStayRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyNamedSecretIsNotSecret(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Secret string `strata:"secret"`
+		Env    string `env:"secret"`
+		Marked string `strata:"marked,secret"`
+	}
+
+	got := make(map[string]bool)
+	for _, v := range strata.EnvVars[config]("APP_") {
+		got[v.Key] = v.IsSecret
+	}
+
+	if want := map[string]bool{
+		"secret": false,
+		"env":    false,
+		"marked": true,
+	}; !maps.Equal(
+		got,
+		want,
+	) {
+		t.Fatalf("IsSecret by key = %v, want %v", got, want)
+	}
+}
