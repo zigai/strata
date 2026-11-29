@@ -392,6 +392,10 @@ func parseTypedEditString(typ reflect.Type, raw string, preserveType bool) (any,
 		return raw, nil
 	}
 
+	if typ.Kind() == reflect.Pointer {
+		return parseTypedEditPointer(typ, raw, preserveType)
+	}
+
 	if typ.Kind() == reflect.Slice {
 		return parseTypedSlice(typ, raw)
 	}
@@ -399,24 +403,29 @@ func parseTypedEditString(typ reflect.Type, raw string, preserveType bool) (any,
 	return parseTypedScalar(typ, raw)
 }
 
+func parseTypedEditPointer(typ reflect.Type, raw string, preserveType bool) (any, error) {
+	value, err := parseTypedEditString(typ.Elem(), raw, preserveType)
+	if err != nil || !preserveType {
+		return value, err
+	}
+
+	parsed := reflect.ValueOf(value)
+	if !parsed.Type().ConvertibleTo(typ.Elem()) {
+		return nil, fmt.Errorf("%w: cannot decode %q as %s", errInvalidEditValue, raw, typ)
+	}
+
+	ptr := reflect.New(typ.Elem())
+	ptr.Elem().Set(parsed.Convert(typ.Elem()))
+
+	return ptr.Interface(), nil
+}
+
 func parseTypedSlice(typ reflect.Type, raw string) (any, error) {
 	if raw == "" {
 		return reflect.MakeSlice(typ, 0, 0).Interface(), nil
 	}
 
-	preserveElements := false
-
-	for _, marshaler := range []reflect.Type{
-		reflect.TypeFor[encoding.TextMarshaler](),
-		reflect.TypeFor[json.Marshaler](),
-		reflect.TypeFor[yaml.Marshaler](),
-	} {
-		if typ.Implements(marshaler) || reflect.PointerTo(typ).Implements(marshaler) {
-			preserveElements = true
-			break
-		}
-	}
-
+	preserveElements := hasSerializer(typ)
 	parts := strings.Split(raw, ",")
 	result := reflect.MakeSlice(typ, len(parts), len(parts))
 	encoded := make([]any, len(parts))
@@ -433,9 +442,20 @@ func parseTypedSlice(typ reflect.Type, raw string) (any, error) {
 		encoded[index] = value
 
 		parsed := reflect.ValueOf(value)
-		if parsed.Type().ConvertibleTo(typ.Elem()) {
+
+		switch {
+		case parsed.Type().ConvertibleTo(typ.Elem()):
 			result.Index(index).Set(parsed.Convert(typ.Elem()))
-		} else {
+		case preserveElements:
+			// Untyped items would bypass the serializer of typ.
+			return nil, fmt.Errorf(
+				"item %d: %w: cannot decode %q as %s",
+				index+1,
+				errInvalidEditValue,
+				part,
+				typ.Elem(),
+			)
+		default:
 			typedResult = false
 		}
 	}
@@ -445,6 +465,20 @@ func parseTypedSlice(typ reflect.Type, raw string) (any, error) {
 	}
 
 	return encoded, nil
+}
+
+func hasSerializer(typ reflect.Type) bool {
+	for _, marshaler := range []reflect.Type{
+		reflect.TypeFor[encoding.TextMarshaler](),
+		reflect.TypeFor[json.Marshaler](),
+		reflect.TypeFor[yaml.Marshaler](),
+	} {
+		if typ.Implements(marshaler) || reflect.PointerTo(typ).Implements(marshaler) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func parseTypedScalar(typ reflect.Type, raw string) (any, error) {

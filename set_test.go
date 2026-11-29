@@ -1892,6 +1892,27 @@ func TestSetReadsUpToTheLoadSizeLimit(t *testing.T) {
 	}
 }
 
+func TestSetWritesSliceOfPointers(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Tags []*int }
+
+	path := writeFile(t, "config.toml", "tags = []\n")
+
+	if err := strata.Set[config](path, "tags", "1,2"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := strata.Load[config](strata.WithPath(path), strata.WithFormats("toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(got.Tags) != 2 || *got.Tags[0] != 1 || *got.Tags[1] != 2 {
+		t.Fatalf("tags = %v, want [1 2]", got.Tags)
+	}
+}
+
 func TestSetEditErrorNamesTheDottedKey(t *testing.T) {
 	t.Parallel()
 
@@ -1904,5 +1925,63 @@ func TestSetEditErrorNamesTheDottedKey(t *testing.T) {
 	err := strata.Set[config](path, "db.port", 8080)
 	if err == nil || !strings.HasPrefix(err.Error(), "update db.port in ") {
 		t.Fatalf("Set through a scalar = %v, want an error naming db.port", err)
+	}
+}
+
+type csvPointerInts []*int
+
+func (c csvPointerInts) MarshalJSON() ([]byte, error) {
+	parts := make([]string, len(c))
+	for index, item := range c {
+		parts[index] = strconv.Itoa(*item)
+	}
+
+	data, err := json.Marshal(strings.Join(parts, ","))
+	if err != nil {
+		return nil, fmt.Errorf("encode csv: %w", err)
+	}
+
+	return data, nil
+}
+
+func (c *csvPointerInts) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("decode csv: %w", err)
+	}
+
+	*c = nil
+
+	for part := range strings.SplitSeq(raw, ",") {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return fmt.Errorf("decode csv item: %w", err)
+		}
+
+		*c = append(*c, &n)
+	}
+
+	return nil
+}
+
+func TestSetWritesANamedPointerSliceThroughItsSerializer(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Tags csvPointerInts }
+
+	path := writeFile(t, "config.json", `{"tags": "5"}`)
+
+	if err := strata.Set[config](path, "tags", "1,2"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := strata.Load[config](strata.WithPath(path), strata.WithFormats("json"))
+	if err != nil {
+		data, _ := os.ReadFile(path)
+		t.Fatalf("load %s: %v", data, err)
+	}
+
+	if len(got.Tags) != 2 || *got.Tags[0] != 1 || *got.Tags[1] != 2 {
+		t.Fatalf("tags = %v, want [1 2]", got.Tags)
 	}
 }
