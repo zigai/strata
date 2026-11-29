@@ -422,6 +422,12 @@ func recordLayerOrigins(
 
 			meta.record(record.Key, origin)
 
+			// A null replaces the whole value, so nothing recorded below it
+			// is part of the result any more.
+			if record.Null {
+				meta.removeDescendants(record.Key)
+			}
+
 			return
 		}
 

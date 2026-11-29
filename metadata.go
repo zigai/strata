@@ -247,6 +247,13 @@ func (m *Metadata) markValueSecret(key jsontext.Pointer) {
 	m.markSecret(secretValue, key)
 }
 
+func (m *Metadata) removeDescendants(key jsontext.Pointer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.removeDescendantsLocked(m.secretKeys.canonical(key))
+}
+
 func (m *Metadata) removeDescendantsLocked(key jsontext.Pointer) {
 	for recorded := range m.origins {
 		if recorded != key && key.Contains(recorded) {

@@ -42,9 +42,15 @@ func walkJSONValue(raw jsontext.Value, key jsontext.Pointer, emit func(Record)) 
 		}
 	}
 
-	emit(Record{Key: key, Line: 0, RawValue: renderJSONValue(raw), IsTemplate: false})
-
 	trimmed := bytes.TrimSpace(raw)
+	emit(Record{
+		Key:        key,
+		Line:       0,
+		RawValue:   renderJSONValue(raw),
+		Null:       string(trimmed) == "null",
+		IsTemplate: false,
+	})
+
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return
 	}

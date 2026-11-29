@@ -33,7 +33,15 @@ func walkTOMLValue(value any, key jsontext.Pointer, emit func(Record)) {
 		return
 	}
 
-	emit(Record{Key: key, Line: 0, RawValue: fmt.Sprintf("%v", value), IsTemplate: false})
+	emit(
+		Record{
+			Key:        key,
+			Line:       0,
+			RawValue:   fmt.Sprintf("%v", value),
+			Null:       false,
+			IsTemplate: false,
+		},
+	)
 
 	sequence := reflect.ValueOf(value)
 	if sequence.Kind() != reflect.Slice && sequence.Kind() != reflect.Array {

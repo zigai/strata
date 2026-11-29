@@ -13,6 +13,10 @@ type Record struct {
 
 	RawValue string
 
+	// Null reports that the key is set to null, which replaces everything
+	// below it.
+	Null bool
+
 	// IsTemplate reports that the key sits under a YAML anchor the document
 	// reuses through an alias, as in a `base: &b {...}` entry that exists to be
 	// merged elsewhere. Only the YAML reader sets it.

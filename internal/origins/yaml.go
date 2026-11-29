@@ -101,7 +101,13 @@ func (w *yamlWalker) value(node *yaml.Node, key jsontext.Pointer, line int, temp
 		return
 	}
 
-	w.emit(Record{Key: key, Line: line, RawValue: yamlRawValue(node), IsTemplate: template})
+	w.emit(Record{
+		Key:        key,
+		Line:       line,
+		RawValue:   yamlRawValue(node),
+		Null:       node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null",
+		IsTemplate: template,
+	})
 
 	if node.Kind != yaml.SequenceNode {
 		return

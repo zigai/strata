@@ -807,6 +807,73 @@ func TestLiteralDottedKeysKeepTheirOwnOrigins(t *testing.T) {
 	}
 }
 
+type nullPointerInner struct{ X int }
+
+type nullPointerConfig struct {
+	P *nullPointerInner
+	S nullPointerInner
+}
+
+func (c *nullPointerConfig) SetDefaults() {
+	c.P = &nullPointerInner{X: 1}
+	c.S.X = 2
+}
+
+func TestOriginsDropChildrenOfANullValue(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct{ name, body string }{
+		{"config.yaml", "p: null\ns: ~\n"},
+		{"config.json", `{"p": null, "s": null}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := writeFile(t, test.name, test.body)
+
+			cfg, meta, err := strata.LoadWithMetadata[nullPointerConfig](
+				strata.WithPath(path),
+				strata.WithFormats(filepath.Ext(test.name)),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if cfg.P != nil || cfg.S.X != 0 {
+				t.Fatalf("cfg = %+v, want both values reset", cfg)
+			}
+
+			for _, key := range []string{"p.x", "s.x"} {
+				if origin, ok := meta.Where(key); ok {
+					t.Errorf("Where(%s) = %+v after its parent was set to null", key, origin)
+				}
+			}
+
+			if origin, ok := meta.Where("p"); !ok || origin.Source != strata.SourceFile {
+				t.Errorf("Where(p) = %+v, %t; want the file", origin, ok)
+			}
+		})
+	}
+}
+
+func TestOriginsKeepChildrenOfAnEmptyMapping(t *testing.T) {
+	t.Parallel()
+
+	path := writeFile(t, "config.yaml", "p: {}\n")
+
+	_, meta, err := strata.LoadWithMetadata[nullPointerConfig](
+		strata.WithPath(path),
+		strata.WithFormats("yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if origin, ok := meta.Where("p.x"); !ok || origin.RawValue != "1" {
+		t.Fatalf("Where(p.x) = %+v, %t; want the kept default", origin, ok)
+	}
+}
+
 func TestLiteralRedactedValueDoesNotMarkKeySecret(t *testing.T) {
 	path := writeFile(t, "config.toml", "token = \"[REDACTED]\"\n")
 	t.Setenv("PROVENANCE_TOKEN", "visible")
