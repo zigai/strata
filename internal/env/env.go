@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zigai/strata/internal/defaulter"
@@ -24,7 +25,14 @@ var (
 	ErrInvalidValue = errors.New("invalid environment variable value")
 
 	ErrInvalidBool = errors.New("cannot parse boolean value")
+
+	namerCache sync.Map // namerKey -> *namer
 )
+
+type namerKey struct {
+	typ    reflect.Type
+	prefix string
+}
 
 type Options struct {
 	Prefix string
@@ -41,6 +49,7 @@ type Var struct {
 
 type namer struct {
 	prefix   string
+	hasAny   bool
 	tagged   map[string]bool
 	exact    map[string]int
 	replaced map[string]int
@@ -77,6 +86,11 @@ func Apply(target any, opts Options) error {
 		return defaulter.ErrInvalidTarget
 	}
 
+	names := namerFor(elem.Type(), opts.Prefix)
+	if !names.hasAny {
+		return nil
+	}
+
 	lookup := opts.Lookup
 	if lookup == nil {
 		lookup = os.LookupEnv
@@ -84,7 +98,7 @@ func Apply(target any, opts Options) error {
 
 	return bindEnvStruct(
 		elem,
-		newNamer(elem.Type(), opts.Prefix),
+		names,
 		rootScope(elem.Type()),
 		lookup,
 		opts.OnBind,
@@ -103,7 +117,7 @@ func Describe(typ reflect.Type, prefix string) []Var {
 		return nil
 	}
 
-	names := newNamer(typ, prefix)
+	names := namerFor(typ, prefix)
 
 	var vars []Var
 
@@ -171,7 +185,15 @@ func (at scope) nested(key string, typ reflect.Type) scope {
 func (at scope) owns(member layout.Member) bool {
 	field, ok := at.layout.Field(member.Key)
 
-	return ok && slices.Equal(field.Index, append(slices.Clone(at.index), member.Field.Index...))
+	return ok && indexEquals(at.index, member.Field.Index, field.Index)
+}
+
+func indexEquals(prefix []int, tail []int, target []int) bool {
+	if len(prefix)+len(tail) != len(target) {
+		return false
+	}
+
+	return slices.Equal(prefix, target[:len(prefix)]) && slices.Equal(tail, target[len(prefix):])
 }
 
 func walkLeaves(
@@ -528,13 +550,29 @@ func lookupEnvValue(
 	return "", "", false
 }
 
-func newNamer(typ reflect.Type, prefix string) *namer {
+func namerFor(typ reflect.Type, prefix string) *namer {
 	for typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
 
+	normPrefix := normalizePrefix(prefix)
+	key := namerKey{typ: typ, prefix: normPrefix}
+
+	if cached, ok := namerCache.Load(key); ok {
+		n, _ := cached.(*namer)
+		return n
+	}
+
+	n := buildNamer(typ, normPrefix)
+	namerCache.Store(key, n)
+
+	return n
+}
+
+func buildNamer(typ reflect.Type, normPrefix string) *namer {
 	n := &namer{
-		prefix:   normalizePrefix(prefix),
+		prefix:   normPrefix,
+		hasAny:   false,
 		tagged:   make(map[string]bool),
 		exact:    make(map[string]int),
 		replaced: make(map[string]int),
@@ -553,6 +591,7 @@ func newNamer(typ reflect.Type, prefix string) *namer {
 
 			for _, name := range taggedNames(sf, n.prefix) {
 				n.tagged[name] = true
+				n.hasAny = true
 			}
 
 			derived := n.derive(key)
@@ -561,12 +600,15 @@ func newNamer(typ reflect.Type, prefix string) *namer {
 			case derived.primary == "":
 			case derived.replaced:
 				n.replaced[derived.primary]++
+				n.hasAny = true
 			default:
 				n.exact[derived.primary]++
+				n.hasAny = true
 			}
 
 			if derived.alias != "" {
 				n.aliases[derived.alias]++
+				n.hasAny = true
 			}
 		},
 	)
