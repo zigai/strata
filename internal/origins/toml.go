@@ -4,7 +4,6 @@ import (
 	"encoding/json/jsontext"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
 
@@ -33,28 +32,41 @@ func walkTOMLValue(value any, key jsontext.Pointer, emit func(Record)) {
 		return
 	}
 
+	_, isMapping := value.(map[string]any)
 	emit(
 		Record{
 			Key:        key,
 			Line:       0,
-			RawValue:   fmt.Sprintf("%v", value),
-			Null:       false,
+			RawValue:   formatTOMLRawValue(value),
+			IsMapping:  isMapping,
 			IsTemplate: false,
 		},
 	)
 
-	sequence := reflect.ValueOf(value)
-	if sequence.Kind() != reflect.Slice && sequence.Kind() != reflect.Array {
+	items, ok := value.([]any)
+	if !ok {
 		return
 	}
 
-	for index := range sequence.Len() {
-		item := sequence.Index(index).Interface()
-
-		kind := reflect.TypeOf(item)
-		if kind != nil &&
-			(kind.Kind() == reflect.Map || kind.Kind() == reflect.Slice || kind.Kind() == reflect.Array) {
+	for index, item := range items {
+		switch item.(type) {
+		case map[string]any, []any:
 			walkTOMLValue(item, key.AppendToken(strconv.Itoa(index)), emit)
 		}
+	}
+}
+
+func formatTOMLRawValue(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case bool:
+		return strconv.FormatBool(v)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	default:
+		return fmt.Sprintf("%v", value)
 	}
 }

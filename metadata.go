@@ -27,6 +27,7 @@ const (
 type Metadata struct {
 	origins     map[jsontext.Pointer]Origin
 	order       []jsontext.Pointer
+	children    map[jsontext.Pointer]map[jsontext.Pointer]struct{}
 	secrets     map[jsontext.Pointer]secretScope
 	secretKeys  *keyTree
 	activeFiles []string
@@ -43,7 +44,8 @@ func NewMetadata() *Metadata {
 	return &Metadata{
 		origins:     make(map[jsontext.Pointer]Origin),
 		order:       nil,
-		secrets:     make(map[jsontext.Pointer]secretScope),
+		children:    nil,
+		secrets:     nil,
 		secretKeys:  nil,
 		activeFiles: make([]string, 0),
 		unknown:     nil,
@@ -94,7 +96,7 @@ func (m *Metadata) Record(origin Origin) {
 		return
 	}
 
-	m.record(key, origin)
+	m.record(key, origin, true)
 }
 
 // RecordSecret marks a configuration key as secret, ensuring any origin recorded
@@ -218,7 +220,7 @@ func (m *Metadata) NewConfigError(key string, err error) *ConfigError {
 	}
 }
 
-func (m *Metadata) record(key jsontext.Pointer, origin Origin) {
+func (m *Metadata) record(key jsontext.Pointer, origin Origin, replace bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -236,29 +238,52 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin) {
 		origin.IsSecret = true
 	}
 
-	if m.secretKeys.sequence(key) {
+	if replace {
 		m.removeDescendantsLocked(key)
 	}
 
 	if _, exists := m.origins[key]; !exists {
 		m.order = append(m.order, key)
+		m.indexAncestorsLocked(key)
 	}
 
 	m.origins[key] = origin
 }
 
-func (m *Metadata) removeDescendants(key jsontext.Pointer) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Metadata) indexAncestorsLocked(key jsontext.Pointer) {
+	for child := key; child != ""; {
+		parent := child.Parent()
+		if parent == "" {
+			return
+		}
 
-	m.removeDescendantsLocked(m.secretKeys.canonical(key))
+		if m.children == nil {
+			m.children = make(map[jsontext.Pointer]map[jsontext.Pointer]struct{})
+		}
+
+		direct, hadParent := m.children[parent]
+		if !hadParent {
+			direct = make(map[jsontext.Pointer]struct{})
+			m.children[parent] = direct
+		}
+
+		direct[child] = struct{}{}
+
+		if hadParent {
+			return
+		}
+
+		child = parent
+	}
 }
 
 func (m *Metadata) removeDescendantsLocked(key jsontext.Pointer) {
-	for recorded := range m.origins {
-		if recorded != key && key.Contains(recorded) {
-			delete(m.origins, recorded)
-		}
+	if len(m.children) == 0 {
+		return
+	}
+
+	if !m.deleteSubtreeLocked(key) {
+		return
 	}
 
 	m.order = slices.DeleteFunc(m.order, func(recorded jsontext.Pointer) bool {
@@ -267,9 +292,34 @@ func (m *Metadata) removeDescendantsLocked(key jsontext.Pointer) {
 	})
 }
 
-// orderBy sorts origins by the declaration order of names; a key below a
+func (m *Metadata) deleteSubtreeLocked(parent jsontext.Pointer) bool {
+	direct := m.children[parent]
+	if len(direct) == 0 {
+		return false
+	}
+
+	delete(m.children, parent)
+
+	removed := false
+
+	for child := range direct {
+		if _, exists := m.origins[child]; exists {
+			delete(m.origins, child)
+
+			removed = true
+		}
+
+		if m.deleteSubtreeLocked(child) {
+			removed = true
+		}
+	}
+
+	return removed
+}
+
+// orderBy sorts origins by the declaration order of ranks; a key below a
 // declared key, such as a map entry, ranks with its nearest declared parent.
-func (m *Metadata) orderBy(names []jsontext.Pointer) {
+func (m *Metadata) orderBy(ranks map[jsontext.Pointer]int) {
 	if m == nil {
 		return
 	}
@@ -277,21 +327,41 @@ func (m *Metadata) orderBy(names []jsontext.Pointer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	ranks := make(map[jsontext.Pointer]int, len(names))
-	for i, name := range names {
-		ranks[name] = i
+	if len(m.order) <= 1 {
+		return
+	}
+
+	fallback := len(ranks)
+	rankOf := func(key jsontext.Pointer) int {
+		for current := key; current != ""; current = current.Parent() {
+			if rank, ok := ranks[current]; ok {
+				return rank
+			}
+		}
+
+		return fallback
+	}
+
+	sorted := true
+	prev := rankOf(m.order[0])
+
+	for i := 1; i < len(m.order); i++ {
+		next := rankOf(m.order[i])
+		if next < prev {
+			sorted = false
+			break
+		}
+
+		prev = next
+	}
+
+	if sorted {
+		return
 	}
 
 	orderRanks := make(map[jsontext.Pointer]int, len(m.order))
 	for _, key := range m.order {
-		orderRanks[key] = len(names)
-
-		for current := key; current != ""; current = current.Parent() {
-			if rank, ok := ranks[current]; ok {
-				orderRanks[key] = rank
-				break
-			}
-		}
+		orderRanks[key] = rankOf(key)
 	}
 
 	sort.SliceStable(
@@ -304,14 +374,18 @@ func (m *Metadata) initMapsLocked() {
 	if m.origins == nil {
 		m.origins = make(map[jsontext.Pointer]Origin)
 	}
-
-	if m.secrets == nil {
-		m.secrets = make(map[jsontext.Pointer]secretScope)
-	}
 }
 
 func (m *Metadata) isSecretLocked(key jsontext.Pointer) bool {
-	if m.secretKeys.secret(key) || m.secrets[key] != 0 {
+	if m.secretKeys.secret(key) {
+		return true
+	}
+
+	if len(m.secrets) == 0 {
+		return false
+	}
+
+	if m.secrets[key] != 0 {
 		return true
 	}
 
@@ -326,6 +400,10 @@ func (m *Metadata) isSecretLocked(key jsontext.Pointer) bool {
 }
 
 func (m *Metadata) markSecret(scope secretScope, key jsontext.Pointer) {
+	if m.secrets == nil {
+		m.secrets = make(map[jsontext.Pointer]secretScope)
+	}
+
 	key = m.secretKeys.canonical(key)
 	m.secrets[key] = max(m.secrets[key], scope)
 }

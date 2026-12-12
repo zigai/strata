@@ -28,9 +28,15 @@ import (
 //
 // Use [LoadWithMetadata] to also learn where each value came from.
 func Load[T any](opts ...Option) (T, error) {
-	target, _, err := LoadWithMetadata[T](opts...)
+	var target T
 
-	return target, err
+	if _, err := loadInto(&target, opts, false); err != nil {
+		var zero T
+
+		return zero, err
+	}
+
+	return target, nil
 }
 
 // LoadWithMetadata is [Load] that also returns the provenance of each resolved
@@ -38,7 +44,7 @@ func Load[T any](opts ...Option) (T, error) {
 func LoadWithMetadata[T any](opts ...Option) (T, *Metadata, error) {
 	var target T
 
-	meta, err := LoadInto(&target, opts...)
+	meta, err := loadInto(&target, opts, true)
 	if err != nil {
 		var zero T
 
@@ -59,6 +65,10 @@ func LoadWithMetadata[T any](opts ...Option) (T, *Metadata, error) {
 // target MUST be a non-nil pointer to a struct; anything else returns
 // [ErrInvalidTarget]. Validation runs at the end of the merge.
 func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
+	return loadInto(target, opts, true)
+}
+
+func loadInto[T any](target *T, opts []Option, returnMeta bool) (*Metadata, error) {
 	if !isStructTarget(target) {
 		return nil, ErrInvalidTarget
 	}
@@ -68,8 +78,7 @@ func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
 		return nil, err
 	}
 
-	meta := NewMetadata()
-	meta.secretKeys = options.keys
+	meta := newLoadMetadata(target, options, returnMeta)
 
 	if err := applyDefaults(target, options, meta); err != nil {
 		return nil, err
@@ -85,31 +94,17 @@ func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
 		}
 	}
 
-	err = env.Apply(target, env.Options{
-		Prefix: options.envPrefix,
-		Lookup: os.LookupEnv,
-		OnBind: func(key jsontext.Pointer, envVar, rawVal string, isSecret bool) {
-			meta.record(key, Origin{
-				Key:      "",
-				Source:   SourceEnv,
-				Path:     envVar,
-				Line:     0,
-				RawValue: rawVal,
-				IsSecret: isSecret,
-			})
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("bind environment variables: %w", err)
+	if err := applyEnv(target, options.envPrefix, meta); err != nil {
+		return nil, err
 	}
 
-	for _, contrib := range options.contributions {
-		if err := contrib(target, meta); err != nil {
-			return nil, err
-		}
+	if err := applyContributions(target, options.contributions, meta); err != nil {
+		return nil, err
 	}
 
-	meta.orderBy(options.keys.names)
+	if meta != nil {
+		meta.orderBy(options.keys.ranks)
+	}
 
 	if err := runValidation(target, meta); err != nil {
 		return nil, err
@@ -118,18 +113,55 @@ func LoadInto[T any](target *T, opts ...Option) (*Metadata, error) {
 	return meta, nil
 }
 
-func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
-	recordDefault := func(key jsontext.Pointer, rawVal string, isSecret bool) {
-		meta.record(key, Origin{
-			Key:      "",
-			Source:   SourceDefault,
-			Path:     "",
-			Line:     0,
-			RawValue: rawVal,
-			IsSecret: isSecret,
-		})
+func newLoadMetadata(target any, options *loadOptions, returnMeta bool) *Metadata {
+	_, needsMetaValidation := target.(MetadataValidator)
+	if !returnMeta && !options.strict && len(options.contributions) == 0 && !needsMetaValidation {
+		return nil
 	}
 
+	meta := NewMetadata()
+	meta.secretKeys = options.keys
+
+	return meta
+}
+
+func applyContributions(target any, contributions []Contribution, meta *Metadata) error {
+	for _, contrib := range contributions {
+		if err := contrib(target, meta); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func applyEnv(target any, prefix string, meta *Metadata) error {
+	var onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool)
+	if meta != nil {
+		onBind = func(key jsontext.Pointer, envVar, rawVal string, isSecret bool) {
+			meta.record(key, Origin{
+				Key:      "",
+				Source:   SourceEnv,
+				Path:     envVar,
+				Line:     0,
+				RawValue: rawVal,
+				IsSecret: isSecret,
+			}, true)
+		}
+	}
+
+	if err := env.Apply(target, env.Options{
+		Prefix: prefix,
+		Lookup: os.LookupEnv,
+		OnBind: onBind,
+	}); err != nil {
+		return fmt.Errorf("bind environment variables: %w", err)
+	}
+
+	return nil
+}
+
+func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
 	if err := defaulter.Apply(target); err != nil {
 		return fmt.Errorf("apply defaults: %w", err)
 	}
@@ -138,6 +170,21 @@ func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
 		if err := opts.defaultsFunc(target); err != nil {
 			return err
 		}
+	}
+
+	if meta == nil {
+		return nil
+	}
+
+	recordDefault := func(key jsontext.Pointer, rawVal string, isSecret bool) {
+		meta.record(key, Origin{
+			Key:      "",
+			Source:   SourceDefault,
+			Path:     "",
+			Line:     0,
+			RawValue: rawVal,
+			IsSecret: isSecret,
+		}, true)
 	}
 
 	if err := defaulter.Report(target, recordDefault); err != nil {
@@ -240,6 +287,10 @@ func applyLayer(target any, layer cascade.Layer, opts *loadOptions, meta *Metada
 		return fmt.Errorf("decode layer %s: %w", layer.Path, err)
 	}
 
+	if meta == nil {
+		return nil
+	}
+
 	meta.RecordActiveFile(layer.Path)
 
 	if aliasTarget, ok := opts.formatAliases[syntaxExt]; ok {
@@ -338,6 +389,15 @@ func loadOptionsFor(typ reflect.Type, opts []Option) (*loadOptions, error) {
 }
 
 func prepareLoadOptions(opts *loadOptions) error {
+	readsFiles := opts.explicitPath != "" || (opts.appName != "" && !opts.withoutFileDiscovery)
+	if !readsFiles && len(opts.formatAliases) == 0 && len(opts.formats) == 0 {
+		return nil
+	}
+
+	if opts.codecs == nil {
+		opts.codecs = codec.NewRegistry()
+	}
+
 	if len(opts.formatAliases) > 0 {
 		if err := resolveFormatAliases(opts); err != nil {
 			return err
@@ -349,27 +409,42 @@ func prepareLoadOptions(opts *loadOptions) error {
 		return err
 	}
 
-	readsFiles := opts.explicitPath != "" || (opts.appName != "" && !opts.withoutFileDiscovery)
 	if readsFiles && len(resolvedExts) == 0 {
 		return ErrNoFormats
 	}
 
 	opts.codecs.Restrict(resolvedExts...)
 
-	if opts.explicitPath != "" && opts.explicitPath != "-" {
-		if _, ok := opts.codecs.Get(filepath.Ext(opts.explicitPath)); !ok {
-			return fmt.Errorf("%w for path %s", ErrUnsupportedFormat, opts.explicitPath)
-		}
+	return prepareExplicitPath(opts, resolvedExts)
+}
+
+func prepareExplicitPath(opts *loadOptions, resolvedExts []string) error {
+	if opts.explicitPath == "" {
+		return nil
 	}
 
 	if opts.explicitPath == "-" {
 		opts.stdinExt = resolvedExts[0]
+		return nil
+	}
+
+	if _, ok := opts.codecs.Get(filepath.Ext(opts.explicitPath)); !ok {
+		return fmt.Errorf("%w for path %s", ErrUnsupportedFormat, opts.explicitPath)
 	}
 
 	return nil
 }
 
 func discoverAndApplyLayers(target any, opts *loadOptions, meta *Metadata) error {
+	if opts.explicitPath == "" && (opts.withoutFileDiscovery || opts.appName == "") {
+		return nil
+	}
+
+	var exts []string
+	if opts.codecs != nil {
+		exts = opts.codecs.Extensions()
+	}
+
 	layers, err := cascade.Discover(cascade.DiscoverOptions{
 		AppName:       opts.appName,
 		ExplicitPath:  opts.explicitPath,
@@ -377,7 +452,7 @@ func discoverAndApplyLayers(target any, opts *loadOptions, meta *Metadata) error
 		SkipDiscovery: opts.withoutFileDiscovery,
 		StdinReader:   opts.stdinReader,
 		MaxFileSize:   opts.maxFileSize,
-		Extensions:    opts.codecs.Extensions(),
+		Extensions:    exts,
 	})
 	if err != nil {
 		return fmt.Errorf("discover configuration layers: %w", err)
@@ -414,16 +489,17 @@ func recordLayerOrigins(
 			IsSecret: false,
 		}
 
+		// A JSON file names its schema, as [Init] writes it, in a top-level
+		// $schema property. Editors read it; it configures nothing unless the
+		// target type declares a field with that key.
+		if ext == ".json" && record.Key == "/"+jsonSchemaProperty && !keys.declared(record.Key) {
+			return
+		}
+
 		if keys.known(record.Key) {
 			origin.IsSecret = keys.secret(record.Key)
 
-			meta.record(record.Key, origin)
-
-			// A null replaces the whole value, so nothing recorded below it
-			// is part of the result any more.
-			if record.Null {
-				meta.removeDescendants(record.Key)
-			}
+			meta.record(record.Key, origin, !record.IsMapping)
 
 			return
 		}
@@ -431,12 +507,6 @@ func recordLayerOrigins(
 		// A key under a reused YAML anchor is a template that other keys merge
 		// or alias; it sets nothing by itself, so it is not a typo either.
 		if record.IsTemplate {
-			return
-		}
-
-		// A JSON file names its schema, as [Init] writes it, in a top-level
-		// $schema property. Editors read it; it configures nothing.
-		if ext == ".json" && record.Key == "/"+jsonSchemaProperty {
 			return
 		}
 

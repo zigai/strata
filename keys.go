@@ -33,13 +33,13 @@ type keyNode struct {
 	children map[string]*keyNode
 	element  *keyNode
 	rest     *keyNode
-	kind     reflect.Kind
 	secret   bool
 }
 
 type keyTree struct {
 	root  *keyNode
 	names []jsontext.Pointer
+	ranks map[jsontext.Pointer]int
 }
 
 // String formats the unknown key and its did-you-mean suggestion, when present.
@@ -68,8 +68,14 @@ func keyTreeFor(typ reflect.Type) *keyTree {
 		return tree
 	}
 
-	tree := &keyTree{root: keyNodeFor(typ, make(map[reflect.Type]*keyNode)), names: nil}
+	tree := &keyTree{root: keyNodeFor(typ, make(map[reflect.Type]*keyNode)), names: nil, ranks: nil}
 	tree.collectNames(typ, "", nil)
+
+	tree.ranks = make(map[jsontext.Pointer]int, len(tree.names))
+	for i, name := range tree.names {
+		tree.ranks[name] = i
+	}
+
 	keyTrees.Store(typ, tree)
 
 	return tree
@@ -81,7 +87,7 @@ func keyNodeFor(typ reflect.Type, nodes map[reflect.Type]*keyNode) *keyNode {
 		return node
 	}
 
-	node := &keyNode{children: nil, element: nil, rest: nil, kind: typ.Kind(), secret: false}
+	node := &keyNode{children: nil, element: nil, rest: nil, secret: false}
 	nodes[typ] = node
 
 	if typ.Kind() == reflect.Map || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array {
@@ -114,7 +120,6 @@ func withSecret(node *keyNode, secret bool) *keyNode {
 		children: node.children,
 		element:  node.element,
 		rest:     node.rest,
-		kind:     node.kind,
 		secret:   true,
 	}
 }
@@ -212,22 +217,26 @@ func (t *keyTree) secret(key jsontext.Pointer) bool {
 	return node.containsSecret(make(map[*keyNode]bool))
 }
 
-func (t *keyTree) sequence(key jsontext.Pointer) bool {
+func (t *keyTree) declared(key jsontext.Pointer) bool {
 	if t == nil {
 		return false
 	}
 
 	node := t.root
 	for token := range key.Tokens() {
-		next, ok := node.step(token)
-		if !ok || next == node && node.children == nil {
+		if node.children == nil {
+			return false
+		}
+
+		next, ok := node.children[token]
+		if !ok {
 			return false
 		}
 
 		node = next
 	}
 
-	return node.kind == reflect.Slice || node.kind == reflect.Array
+	return true
 }
 
 // namedChild matches token against the declared keys exactly first, then

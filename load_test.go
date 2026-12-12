@@ -1282,3 +1282,91 @@ func TestParentSetDefaultsWinsOverNestedSetDefaults(t *testing.T) {
 		t.Fatalf("replica.port origin = %+v, want 7000", origin)
 	}
 }
+
+func TestJSONSchemaPropertyIsNotDecodedIntoInlineMap(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Port   int            `json:"port"`
+		Extras map[string]int `strata:",inline"`
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := strata.Init[config](
+		path,
+		strata.WithSchemaURL("https://example.test/schema.json"),
+	); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithPath(path),
+		strata.WithFormats("json"),
+		strata.WithStrict(),
+	)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if len(cfg.Extras) != 0 {
+		t.Fatalf("Extras = %v, want empty", cfg.Extras)
+	}
+
+	if origin, ok := meta.Where("$schema"); ok {
+		t.Fatalf("Where($schema) = %+v, want none", origin)
+	}
+}
+
+func TestWithStdinOsStdinIsNotCached(t *testing.T) {
+	type config struct {
+		Port int `toml:"port"`
+	}
+
+	origStdin := os.Stdin
+	defer func() { os.Stdin = origStdin }()
+
+	pipe := func(content string) *os.File {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe: %v", err)
+		}
+
+		t.Cleanup(func() { _ = r.Close() })
+
+		if _, err := w.WriteString(content); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		if err := w.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		return r
+	}
+
+	os.Stdin = pipe("port = 1111\n")
+
+	first, err := strata.Load[config](
+		strata.WithPath("-"),
+		strata.WithFormats("toml"),
+		strata.WithStdin(os.Stdin),
+	)
+	if err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+
+	os.Stdin = pipe("port = 2222\n")
+
+	second, err := strata.Load[config](
+		strata.WithPath("-"),
+		strata.WithFormats("toml"),
+		strata.WithStdin(os.Stdin),
+	)
+	if err != nil {
+		t.Fatalf("second Load: %v", err)
+	}
+
+	if first.Port != 1111 || second.Port != 2222 {
+		t.Fatalf("ports = (%d, %d), want (1111, 2222)", first.Port, second.Port)
+	}
+}

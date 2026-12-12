@@ -168,6 +168,10 @@ func (o *overlay) applyStruct(node overlayNode, target reflect.Value, key jsonte
 
 		info, ok := fields.lookup(entry.name)
 		if !ok {
+			if o.format == "json" && key == "" && entry.name == "$schema" {
+				continue
+			}
+
 			if fields.inline != nil {
 				if inline, found := settableField(target, fields.inline); found {
 					o.applyMapEntry(entry, inline, entryKey)

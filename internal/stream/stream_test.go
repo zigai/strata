@@ -119,3 +119,48 @@ func TestReadStdinPartialReadCorruptionPrevention(t *testing.T) {
 		t.Fatalf("call 2: expected ErrFileTooLarge (not corrupted partial read), got %v", cachedErr)
 	}
 }
+
+func TestReadStdinExplicitOsStdinIsNotCached(t *testing.T) {
+	resetForTesting()
+	defer resetForTesting()
+
+	origStdin := os.Stdin
+	defer func() { os.Stdin = origStdin }()
+
+	pipe := func(content string) *os.File {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe: %v", err)
+		}
+
+		t.Cleanup(func() { _ = r.Close() })
+
+		if _, err := w.WriteString(content); err != nil {
+			t.Fatalf("write pipe: %v", err)
+		}
+
+		if err := w.Close(); err != nil {
+			t.Fatalf("close pipe: %v", err)
+		}
+
+		return r
+	}
+
+	os.Stdin = pipe("port = 1111\n")
+
+	first, err := ReadStdin(os.Stdin, 1024)
+	if err != nil {
+		t.Fatalf("first ReadStdin: %v", err)
+	}
+
+	os.Stdin = pipe("port = 2222\n")
+
+	second, err := ReadStdin(os.Stdin, 1024)
+	if err != nil {
+		t.Fatalf("second ReadStdin: %v", err)
+	}
+
+	if string(first) != "port = 1111\n" || string(second) != "port = 2222\n" {
+		t.Fatalf("explicit os.Stdin reads = (%q, %q), want distinct reads", first, second)
+	}
+}

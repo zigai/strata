@@ -13,9 +13,9 @@ type Record struct {
 
 	RawValue string
 
-	// Null reports that the key is set to null, which replaces everything
-	// below it.
-	Null bool
+	// IsMapping reports that the key holds an empty mapping, which merges with
+	// existing children rather than replacing them.
+	IsMapping bool
 
 	// IsTemplate reports that the key sits under a YAML anchor the document
 	// reuses through an alias, as in a `base: &b {...}` entry that exists to be

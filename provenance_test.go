@@ -894,3 +894,61 @@ func TestLiteralRedactedValueDoesNotMarkKeySecret(t *testing.T) {
 		t.Fatalf("Token = %q, Where(token) = %+v", cfg.Token, origin)
 	}
 }
+
+func TestReplacedInterfaceDropsChildOrigins(t *testing.T) {
+	type config struct {
+		Dynamic any
+		Extras  map[string]any `strata:",inline"`
+	}
+
+	base := writeFile(t, "base.yaml", "dynamic:\n  a: 1\nother:\n  b: 2\n")
+	override := writeFile(t, "override.yaml", "dynamic:\n  - 1\n  - 2\nother: scalar\n")
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithPath(base),
+		strata.WithFormats("yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := meta.Where("dynamic.a"); !ok {
+		t.Fatalf("base load missing dynamic.a origin")
+	}
+
+	_ = cfg
+
+	// Load both layers via user + explicit path so override replaces base.
+	userDir := t.TempDir()
+
+	appDir := filepath.Join(userDir, "ifaceapp")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(
+		filepath.Join(appDir, "config.yaml"),
+		[]byte("dynamic:\n  a: 1\nother:\n  b: 2\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("XDG_CONFIG_HOME", userDir)
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
+
+	_, meta, err = strata.LoadWithMetadata[config](
+		strata.WithAppName("ifaceapp"),
+		strata.WithPath(override),
+		strata.WithFormats("yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, key := range []string{"dynamic.a", "other.b"} {
+		if origin, ok := meta.Where(key); ok {
+			t.Errorf("Where(%s) = %+v after parent value was replaced, want none", key, origin)
+		}
+	}
+}

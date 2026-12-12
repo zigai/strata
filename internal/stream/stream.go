@@ -60,14 +60,11 @@ func ReadStdin(r io.Reader, maxBytes int64) ([]byte, error) {
 		maxBytes = DefaultMaxFileSize
 	}
 
-	reader := r
-	if reader == nil {
-		reader = os.Stdin
+	if r != nil {
+		return ReadBounded(r, maxBytes)
 	}
 
-	if reader != os.Stdin {
-		return ReadBounded(reader, maxBytes)
-	}
+	reader := os.Stdin
 
 	stdinMu.Lock()
 	defer stdinMu.Unlock()
@@ -94,10 +91,8 @@ func ReadStdin(r io.Reader, maxBytes int64) ([]byte, error) {
 
 	data, err := ReadBounded(reader, maxBytes)
 	if err != nil {
-		if seeker, ok := reader.(io.Seeker); ok {
-			if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr == nil {
-				return nil, fmt.Errorf("read stdin configuration: %w", err)
-			}
+		if _, seekErr := reader.Seek(0, io.SeekStart); seekErr == nil {
+			return nil, fmt.Errorf("read stdin configuration: %w", err)
 		}
 
 		stdinCache.data = data

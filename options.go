@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -386,8 +385,8 @@ func defaultLoadOptions() *loadOptions {
 		envPrefix:            "",
 		explicitPath:         "",
 		optionalPath:         false,
-		stdinReader:          os.Stdin,
-		codecs:               codec.NewRegistry(),
+		stdinReader:          nil,
+		codecs:               nil,
 		defaultsFunc:         nil,
 		maxFileSize:          stream.DefaultMaxFileSize,
 		withoutFileDiscovery: false,

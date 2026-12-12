@@ -47,7 +47,7 @@ func walkJSONValue(raw jsontext.Value, key jsontext.Pointer, emit func(Record)) 
 		Key:        key,
 		Line:       0,
 		RawValue:   renderJSONValue(raw),
-		Null:       string(trimmed) == "null",
+		IsMapping:  isJSONObject(raw),
 		IsTemplate: false,
 	})
 
