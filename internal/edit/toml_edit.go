@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/zigai/strata/internal/keypath"
@@ -383,9 +384,7 @@ func handleInlineTableUpdate(
 			continue
 		}
 
-		line := lines[cand.lineIdx]
-		afterEq := strings.TrimSpace(line[cand.eqIdx+1:])
-		valWithoutComment := stripInlineComment(afterEq)
+		valWithoutComment := extractAssignmentValue(lines, cand)
 
 		if strings.HasPrefix(valWithoutComment, "{") && strings.HasSuffix(valWithoutComment, "}") {
 			remainingParts := targetParts[len(cand.fullKey):]
@@ -395,9 +394,7 @@ func handleInlineTableUpdate(
 				return nil, false, err
 			}
 
-			lines[cand.lineIdx] = replaceLineValue(line, cand.eqIdx, updatedInline)
-
-			return lines, true, nil
+			return updateMatchingLine(lines, cand, updatedInline), true, nil
 		}
 
 		var key jsontext.Pointer
@@ -413,6 +410,33 @@ func handleInlineTableUpdate(
 	}
 
 	return lines, false, nil
+}
+
+func extractAssignmentValue(lines []string, cand tomlAssignment) string {
+	if cand.endIdx == cand.lineIdx {
+		afterEq := strings.TrimSpace(lines[cand.lineIdx][cand.eqIdx+1:])
+		return stripInlineComment(afterEq)
+	}
+
+	var lexer tomlLexer
+
+	parts := make([]string, 0, cand.endIdx-cand.lineIdx+1)
+	first := lines[cand.lineIdx][cand.eqIdx+1:]
+	lexer.scan(first, '#')
+	parts = append(parts, first)
+
+	for index := cand.lineIdx + 1; index <= cand.endIdx; index++ {
+		line := lines[index]
+		comment := lexer.scan(line, '#')
+
+		if index == cand.endIdx && comment >= 0 {
+			line = line[:comment]
+		}
+
+		parts = append(parts, line)
+	}
+
+	return strings.TrimSpace(strings.Join(parts, "\n"))
 }
 
 func joinLines(lines []string, crlf bool) []byte {
@@ -597,6 +621,10 @@ func updateMatchingLine(lines []string, cand tomlAssignment, formattedVal string
 }
 
 func formatTOMLValue(value any) (string, error) {
+	if scalar, ok := formatTOMLScalar(value); ok {
+		return scalar, nil
+	}
+
 	reflected := reflect.ValueOf(value)
 	if !reflected.IsValid() {
 		return "", fmt.Errorf("%w: nil has no toml value", codec.ErrMalformed)
@@ -621,6 +649,42 @@ func formatTOMLValue(value any) (string, error) {
 	}
 
 	return formatDecodedTOMLValue(document["_k"])
+}
+
+func formatTOMLScalar(value any) (string, bool) {
+	switch v := value.(type) {
+	case bool:
+		return strconv.FormatBool(v), true
+	case int:
+		return strconv.Itoa(v), true
+	case int64:
+		return strconv.FormatInt(v, 10), true
+	case int32:
+		return strconv.FormatInt(int64(v), 10), true
+	case int16:
+		return strconv.FormatInt(int64(v), 10), true
+	case int8:
+		return strconv.FormatInt(int64(v), 10), true
+	default:
+		return formatTOMLUint(value)
+	}
+}
+
+func formatTOMLUint(value any) (string, bool) {
+	switch v := value.(type) {
+	case uint:
+		return strconv.FormatUint(uint64(v), 10), true
+	case uint64:
+		return strconv.FormatUint(v, 10), true
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10), true
+	case uint16:
+		return strconv.FormatUint(uint64(v), 10), true
+	case uint8:
+		return strconv.FormatUint(uint64(v), 10), true
+	default:
+		return "", false
+	}
 }
 
 func formatDecodedTOMLValue(value any) (string, error) {
@@ -729,7 +793,7 @@ func appendRootKey(lines []string, scanned []tomlLine, key string, formattedVal 
 
 	for i, info := range scanned {
 		if info.header != nil {
-			insertIdx = i
+			insertIdx = sectionInsertIndex(lines, 0, i)
 			break
 		}
 	}
@@ -738,6 +802,20 @@ func appendRootKey(lines []string, scanned []tomlLine, key string, formattedVal 
 	lines = slices.Insert(lines, insertIdx, newLine)
 
 	return []byte(strings.Join(lines, "\n"))
+}
+
+func sectionInsertIndex(lines []string, minIdx int, headerIdx int) int {
+	idx := headerIdx
+
+	for idx > minIdx && strings.HasPrefix(strings.TrimSpace(lines[idx-1]), "#") {
+		idx--
+	}
+
+	for idx > minIdx && strings.TrimSpace(lines[idx-1]) == "" {
+		idx--
+	}
+
+	return idx
 }
 
 func appendTableKey(
@@ -762,7 +840,7 @@ func appendTableKey(
 
 		for i := tableIdx + 1; i < len(lines); i++ {
 			if scanned[i].header != nil {
-				insertIdx = i
+				insertIdx = sectionInsertIndex(lines, tableIdx+1, i)
 				break
 			}
 		}

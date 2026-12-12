@@ -639,3 +639,68 @@ arr = [
 		t.Errorf("trailing comment padding was not collapsed:\n%s", got)
 	}
 }
+
+func TestUpdateTOMLAppendKeepsNextTableComment(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		parts []string
+		val   any
+		want  string
+	}{
+		{
+			name:  "table append before comment block",
+			input: "[s]\nx = 1\n\n# about db\n[db]\ny = 2\n",
+			parts: []string{"s", "z"},
+			val:   3,
+			want:  "[s]\nx = 1\nz = 3\n\n# about db\n[db]\ny = 2\n",
+		},
+		{
+			name:  "root append before comment block",
+			input: "x = 1\n\n# about db\n[db]\ny = 2\n",
+			parts: []string{"z"},
+			val:   3,
+			want:  "x = 1\nz = 3\n\n# about db\n[db]\ny = 2\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := edit.UpdateTOML([]byte(tc.input), tc.parts, tc.val)
+			if err != nil {
+				t.Fatalf("UpdateTOML: %v", err)
+			}
+
+			if string(got) != tc.want {
+				t.Fatalf("UpdateTOML =\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateTOMLMultilineInlineTable(t *testing.T) {
+	t.Parallel()
+
+	const input = "t = { a = \"\"\"\nline1\nline2\n\"\"\", b = 1 } # keep\n"
+
+	got, err := edit.UpdateTOML([]byte(input), []string{"t", "b"}, 2)
+	if err != nil {
+		t.Fatalf("UpdateTOML: %v", err)
+	}
+
+	var doc map[string]any
+	if err := toml.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("Unmarshal(%q): %v", got, err)
+	}
+
+	inner, _ := doc["t"].(map[string]any)
+	if inner["a"] != "line1\nline2\n" || inner["b"] != int64(2) {
+		t.Fatalf("decoded = %#v, want a=\"line1\\nline2\\n\" and b=2\nraw:\n%s", inner, got)
+	}
+
+	if !strings.Contains(string(got), "# keep") {
+		t.Errorf("lost trailing comment:\n%s", got)
+	}
+}
