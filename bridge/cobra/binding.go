@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	showColumnPadding  = 2
-	configSetArgCount  = 2
-	skipLoadAnnotation = "github.com/zigai/strata/skip-load"
+	showColumnPadding      = 2
+	configSetArgCount      = 2
+	skipLoadAnnotation     = "github.com/zigai/strata/skip-load"
+	skipSelfLoadAnnotation = "github.com/zigai/strata/skip-self-load"
 )
 
 type boundFlag struct {
@@ -87,6 +88,12 @@ func Bind[T any](root *cobra.Command, cfg *T, opts ...strata.Option) *Binding[T]
 	previous := root.PersistentPreRun
 	previousE := root.PersistentPreRunE
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if ctx := cmd.Context(); ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("load configuration: %w", err)
+			}
+		}
+
 		if previous != nil {
 			previous(cmd, args)
 		}
@@ -122,6 +129,10 @@ func SkipLoad(cmds ...*cobra.Command) {
 }
 
 func skipCommand(cmd *cobra.Command) bool {
+	if cmd != nil && cmd.Annotations[skipSelfLoadAnnotation] == "true" {
+		return true
+	}
+
 	for current := cmd; current != nil; current = current.Parent() {
 		if current.Annotations[skipLoadAnnotation] == "true" || isBuiltIn(current) {
 			return true
@@ -196,6 +207,12 @@ func (b *Binding[T]) FlagP(flagSet *pflag.FlagSet, key string, shorthand string,
 // Load merges defaults, files, environment, and changed flags into the bound
 // struct. Call it from a child PersistentPreRunE that overrides root's hook.
 func (b *Binding[T]) Load(cmd *cobra.Command) error {
+	if ctx := cmd.Context(); ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("load configuration: %w", err)
+		}
+	}
+
 	cmd.SilenceUsage = true
 
 	opts := append([]strata.Option(nil), b.opts...)
@@ -296,7 +313,15 @@ func (b *Binding[T]) Init() (string, error) {
 // ConfigCommand builds config show, set, init, and path from this binding.
 // Set, init, and path run even when an existing configuration file is invalid.
 func (b *Binding[T]) ConfigCommand() *cobra.Command {
-	config := &cobra.Command{Use: "config", Short: "Show and edit the configuration"}
+	config := &cobra.Command{
+		Use:         "config",
+		Short:       "Show and edit the configuration",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{skipSelfLoadAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		},
+	}
 	set := b.configSetCommand()
 	init := b.configInitCommand()
 	path := b.configPathCommand()

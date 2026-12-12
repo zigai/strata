@@ -2,6 +2,7 @@ package stratacobra_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"maps"
@@ -444,4 +445,79 @@ func TestSecretFlagPanicQuotesKey(t *testing.T) {
 	root := &cobra.Command{Use: "test"}
 	binding := stratacobra.Bind(root, &cfg)
 	binding.Flag(root.Flags(), `api"key`, "secret")
+}
+
+func TestCobraCanceledContextSkipsLoadAndAction(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("port = 42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg bridgetest.Config
+
+	contributionRan := false
+	actionRan := false
+
+	root := &cobra.Command{
+		Use:           bridgetest.AppName,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE: func(*cobra.Command, []string) error {
+			actionRan = true
+			return nil
+		},
+	}
+	stratacobra.Bind(
+		root,
+		&cfg,
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithContribution(func(any, *strata.Metadata) error {
+			contributionRan = true
+			return nil
+		}),
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := root.ExecuteContext(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ExecuteContext = %v, want context.Canceled", err)
+	}
+
+	if contributionRan || actionRan || cfg.Port != 0 {
+		t.Fatalf(
+			"ran with canceled context: contribution=%t action=%t port=%d",
+			contributionRan,
+			actionRan,
+			cfg.Port,
+		)
+	}
+}
+
+func TestCobraConfigCommandRejectsUnknownSubcommand(t *testing.T) {
+	t.Parallel()
+
+	var cfg bridgetest.Config
+
+	root := &cobra.Command{Use: bridgetest.AppName, SilenceErrors: true, SilenceUsage: true}
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	b := stratacobra.Bind(root, &cfg, strata.WithFormats("toml"))
+	root.AddCommand(b.ConfigCommand())
+
+	root.SetArgs([]string{"config", "bogus"})
+
+	if err := root.Execute(); err == nil {
+		t.Fatal("config bogus returned nil, want unknown command error")
+	}
+
+	root.SetArgs([]string{"config"})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("bare config returned %v, want nil", err)
+	}
 }
