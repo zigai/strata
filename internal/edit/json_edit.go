@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/zigai/strata/internal/keypath"
 
@@ -61,6 +62,99 @@ func UpdateJSON(data []byte, parts []string, value any) ([]byte, error) {
 	}
 
 	return withLineEndings(append(updated, '\n'), data), nil
+}
+
+func DeleteJSON(data []byte, parts []string) ([]byte, error) {
+	if len(parts) == 0 {
+		return nil, keypath.ErrEmpty
+	}
+
+	var raw jsontext.Value
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+
+	//nolint:exhaustive // all other JSON kinds are non-object roots
+	switch raw.Kind() {
+	case '{':
+	case 'n':
+		return slices.Clone(data), nil
+	default:
+		return nil, ErrRootNotMapping
+	}
+
+	var root map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+
+	indent := jsonSourceIndent(data)
+
+	changed, err := deleteNested(root, parts, indent)
+	if err != nil {
+		return nil, err
+	}
+
+	if !changed {
+		return slices.Clone(data), nil
+	}
+
+	updated, err := json.Marshal(root, jsontext.WithIndent(indent), json.Deterministic(true))
+	if err != nil {
+		return nil, fmt.Errorf("marshal updated json: %w", err)
+	}
+
+	return withLineEndings(append(updated, '\n'), data), nil
+}
+
+func deleteNested(
+	obj map[string]jsontext.Value,
+	parts []string,
+	indent string,
+) (bool, error) {
+	key := parts[0]
+
+	raw, exists := obj[key]
+	if !exists {
+		return false, nil
+	}
+
+	if len(parts) == 1 {
+		delete(obj, key)
+		return true, nil
+	}
+
+	if raw.Kind() == 'n' {
+		return false, nil
+	}
+
+	if !isJSONObject(raw) {
+		return false, fmt.Errorf("%w: %q", ErrPathNotMapping, key)
+	}
+
+	var child map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &child); err != nil {
+		return false, fmt.Errorf("parse nested object %q: %w", key, err)
+	}
+
+	changed, err := deleteNested(child, parts[1:], indent)
+	if err != nil || !changed {
+		return changed, err
+	}
+
+	if len(child) == 0 {
+		delete(obj, key)
+		return true, nil
+	}
+
+	encoded, err := json.Marshal(child, jsontext.WithIndent(indent), json.Deterministic(true))
+	if err != nil {
+		return false, fmt.Errorf("marshal nested object %q: %w", key, err)
+	}
+
+	obj[key] = jsontext.Value(encoded)
+
+	return true, nil
 }
 
 func setNested(

@@ -85,7 +85,7 @@ func UpdateTOMLFormatted(
 		cand := candidates[matchIdx]
 		lines = updateMatchingLine(lines, cand, formattedVal)
 		keyUpdated = true
-	} else if trimmed, replaced := removeTOMLSubtree(lines, scanned, candidates, targetParts); replaced {
+	} else if trimmed, replaced := removeTOMLSubtreeKeepHeaders(lines, scanned, candidates, targetParts); replaced {
 		lines = trimmed
 		scanned = scanTOMLLines(lines)
 		candidates = collectAssignments(lines, scanned)
@@ -119,6 +119,221 @@ func UpdateTOMLFormatted(
 	}
 
 	return result, nil
+}
+
+func DeleteTOML(data []byte, parts []string) ([]byte, error) {
+	targetParts, err := tomlTargetParts(data, parts)
+	if err != nil {
+		return nil, err
+	}
+
+	crlf := bytes.Contains(data, []byte("\r\n"))
+	rawLines := strings.Split(string(data), "\n")
+
+	lines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+
+	scanned := scanTOMLLines(lines)
+	candidates := collectAssignments(lines, scanned)
+
+	var changed bool
+
+	if matchIdx := findMatchingCandidate(candidates, targetParts); matchIdx != -1 {
+		lines = removeTOMLCandidate(lines, scanned, candidates, matchIdx)
+		changed = true
+	} else if trimmed, replaced := removeTOMLSubtree(lines, scanned, candidates, targetParts); replaced {
+		lines = trimmed
+		changed = true
+	} else {
+		lines, changed, err = handleInlineTableDelete(lines, scanned, candidates, targetParts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if !changed {
+		return slices.Clone(data), nil
+	}
+
+	result := joinLines(lines, crlf)
+
+	var dummy any
+	if err := toml.Unmarshal(result, &dummy); err != nil {
+		return nil, fmt.Errorf("%w: %w", codec.ErrMalformed, err)
+	}
+
+	return result, nil
+}
+
+func removeTOMLCandidate(
+	lines []string,
+	scanned []tomlLine,
+	candidates []tomlAssignment,
+	matchIdx int,
+) []string {
+	cand := candidates[matchIdx]
+
+	headerIdx := -1
+
+	for i := cand.lineIdx - 1; i >= 0; i-- {
+		if scanned[i].header != nil {
+			headerIdx = i
+			break
+		}
+	}
+
+	removeHeader := false
+
+	if headerIdx != -1 {
+		nextHeader := len(lines)
+		for i := headerIdx + 1; i < len(lines); i++ {
+			if scanned[i].header != nil {
+				nextHeader = i
+				break
+			}
+		}
+
+		removeHeader = !sectionHasOtherCandidate(candidates, matchIdx, headerIdx, nextHeader)
+	}
+
+	lines = slices.Delete(lines, cand.lineIdx, cand.endIdx+1)
+
+	if removeHeader {
+		start := headerIdx
+		end := headerIdx + 1
+
+		if start > 0 && strings.TrimSpace(lines[start-1]) == "" &&
+			(end >= len(lines) || strings.TrimSpace(lines[end]) == "") {
+			start--
+		}
+
+		lines = slices.Delete(lines, start, end)
+	}
+
+	return lines
+}
+
+func sectionHasOtherCandidate(
+	candidates []tomlAssignment,
+	skipIdx int,
+	headerIdx int,
+	nextHeader int,
+) bool {
+	for i, c := range candidates {
+		if i != skipIdx && c.lineIdx > headerIdx && c.lineIdx < nextHeader {
+			return true
+		}
+	}
+
+	return false
+}
+
+func handleInlineTableDelete(
+	lines []string,
+	scanned []tomlLine,
+	candidates []tomlAssignment,
+	targetParts []string,
+) ([]string, bool, error) {
+	for idx, cand := range candidates {
+		if len(cand.fullKey) >= len(targetParts) ||
+			!partsEqual(cand.fullKey, targetParts[:len(cand.fullKey)]) {
+			continue
+		}
+
+		valWithoutComment := extractAssignmentValue(lines, cand)
+		if !strings.HasPrefix(valWithoutComment, "{") ||
+			!strings.HasSuffix(valWithoutComment, "}") {
+			var key jsontext.Pointer
+			for _, part := range cand.fullKey {
+				key = key.AppendToken(part)
+			}
+
+			return nil, false, fmt.Errorf(
+				`%w: key "%s" is not a table`,
+				ErrPathNotMapping,
+				keypath.Format(key),
+			)
+		}
+
+		remainingParts := targetParts[len(cand.fullKey):]
+
+		updatedInline, changed, empty, err := deleteInlineTable(valWithoutComment, remainingParts)
+		if err != nil || !changed {
+			return lines, changed, err
+		}
+
+		if empty {
+			return removeTOMLCandidate(lines, scanned, candidates, idx), true, nil
+		}
+
+		return updateMatchingLine(lines, cand, updatedInline), true, nil
+	}
+
+	return lines, false, nil
+}
+
+func deleteInlineTable(inlineText string, parts []string) (string, bool, bool, error) {
+	var m map[string]any
+	if err := toml.Unmarshal([]byte("dummy = "+inlineText), &m); err != nil {
+		return "", false, false, fmt.Errorf("parse inline table: %w", err)
+	}
+
+	tableMap, ok := m["dummy"].(map[string]any)
+	if !ok {
+		return "", false, false, ErrPathNotMapping
+	}
+
+	changed, err := deleteMapNested(tableMap, parts)
+	if err != nil || !changed {
+		return "", changed, false, err
+	}
+
+	if len(tableMap) == 0 {
+		return "", true, true, nil
+	}
+
+	formatted, err := formatInlineTable(tableMap)
+	if err != nil {
+		return "", false, false, err
+	}
+
+	return formatted, true, false, nil
+}
+
+func deleteMapNested(m map[string]any, parts []string) (bool, error) {
+	if len(parts) == 0 {
+		return false, nil
+	}
+
+	key := parts[0]
+
+	child, exists := m[key]
+	if !exists {
+		return false, nil
+	}
+
+	if len(parts) == 1 {
+		delete(m, key)
+		return true, nil
+	}
+
+	childMap, ok := child.(map[string]any)
+	if !ok {
+		return false, ErrPathNotMapping
+	}
+
+	changed, err := deleteMapNested(childMap, parts[1:])
+	if err != nil || !changed {
+		return changed, err
+	}
+
+	if len(childMap) == 0 {
+		delete(m, key)
+	}
+
+	return true, nil
 }
 
 func tomlTargetParts(data []byte, targetParts []string) ([]string, error) {
@@ -326,7 +541,36 @@ func removeTOMLSubtree(
 	candidates []tomlAssignment,
 	targetParts []string,
 ) ([]string, bool) {
-	removed := make([]bool, len(lines))
+	removed, replaced := markTOMLSubtree(scanned, candidates, targetParts)
+	if !replaced {
+		return lines, false
+	}
+
+	markEmptiedHeaders(scanned, candidates, removed)
+
+	return filterKeptLines(lines, removed), true
+}
+
+func removeTOMLSubtreeKeepHeaders(
+	lines []string,
+	scanned []tomlLine,
+	candidates []tomlAssignment,
+	targetParts []string,
+) ([]string, bool) {
+	removed, replaced := markTOMLSubtree(scanned, candidates, targetParts)
+	if !replaced {
+		return lines, false
+	}
+
+	return filterKeptLines(lines, removed), true
+}
+
+func markTOMLSubtree(
+	scanned []tomlLine,
+	candidates []tomlAssignment,
+	targetParts []string,
+) ([]bool, bool) {
+	removed := make([]bool, len(scanned))
 	replaced := false
 
 	for index, line := range scanned {
@@ -348,10 +592,10 @@ func removeTOMLSubtree(
 		}
 	}
 
-	if !replaced {
-		return lines, false
-	}
+	return removed, replaced
+}
 
+func filterKeptLines(lines []string, removed []bool) []string {
 	kept := make([]string, 0, len(lines))
 	for index, line := range lines {
 		if !removed[index] {
@@ -359,7 +603,53 @@ func removeTOMLSubtree(
 		}
 	}
 
-	return kept, true
+	return kept
+}
+
+func markEmptiedHeaders(scanned []tomlLine, candidates []tomlAssignment, removed []bool) {
+	for headerIdx, line := range scanned {
+		if line.header == nil || removed[headerIdx] {
+			continue
+		}
+
+		nextHeader := nextHeaderIndex(scanned, headerIdx)
+		if sectionEmptied(candidates, removed, headerIdx, nextHeader) {
+			removed[headerIdx] = true
+		}
+	}
+}
+
+func nextHeaderIndex(scanned []tomlLine, headerIdx int) int {
+	for i := headerIdx + 1; i < len(scanned); i++ {
+		if scanned[i].header != nil {
+			return i
+		}
+	}
+
+	return len(scanned)
+}
+
+func sectionEmptied(
+	candidates []tomlAssignment,
+	removed []bool,
+	headerIdx int,
+	nextHeader int,
+) bool {
+	removedAny := false
+
+	for _, cand := range candidates {
+		if cand.lineIdx <= headerIdx || cand.lineIdx >= nextHeader {
+			continue
+		}
+
+		if !removed[cand.lineIdx] {
+			return false
+		}
+
+		removedAny = true
+	}
+
+	return removedAny
 }
 
 func findMatchingCandidate(candidates []tomlAssignment, targetParts []string) int {

@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	defaultYAMLIndent = 2
+	defaultYAMLIndent  = 2
+	yamlMappingPairLen = 2
 
 	quotedStyles = yaml.SingleQuotedStyle | yaml.DoubleQuotedStyle
 	blockStyles  = yaml.LiteralStyle | yaml.FoldedStyle
@@ -111,6 +112,142 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 	encoded = wrapDocumentMarkers(encoded, head, foot, hasStart, hasEnd)
 
 	return withLineEndings(encoded, data), nil
+}
+
+func DeleteYAML(data []byte, parts []string) ([]byte, error) {
+	if len(parts) == 0 {
+		return nil, keypath.ErrEmpty
+	}
+
+	doc, err := parseSingleYAMLDocument(data)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(doc.Content) == 0 || isYAMLNull(doc.Content[0]) {
+		return slices.Clone(data), nil
+	}
+
+	rootMapping := doc.Content[0]
+	if rootMapping.Kind != yaml.MappingNode {
+		return nil, ErrRootNotMapping
+	}
+
+	indent := yamlSourceIndent(doc.Content, data)
+
+	offsets := sequenceOffsets{
+		underKeys: make(map[*yaml.Node]int),
+		inItems:   make(map[*yaml.Node]int),
+	}
+	collectSequenceOffsets(&doc, bytes.SplitAfter(data, []byte("\n")), offsets)
+
+	changed, err := deleteMappingNode(rootMapping, parts)
+	if err != nil {
+		return nil, err
+	}
+
+	if !changed {
+		return slices.Clone(data), nil
+	}
+
+	hasStart, hasEnd := documentMarkers(data)
+
+	head, foot := detachDocumentComments(&doc, data, hasStart, hasEnd)
+
+	encoded, checked, err := encodeYAMLDocument(&doc, indent)
+	if err != nil {
+		return nil, err
+	}
+
+	encoded = restoreSequenceIndent(encoded, &doc, checked, offsets)
+	encoded = wrapDocumentMarkers(encoded, head, foot, hasStart, hasEnd)
+
+	return withLineEndings(encoded, data), nil
+}
+
+func deleteMappingNode(mapping *yaml.Node, parts []string) (bool, error) {
+	if len(parts) == 0 {
+		return false, nil
+	}
+
+	matchIdx := findMatchingKeyIndex(mapping, parts[0])
+	if matchIdx == -1 {
+		return false, nil
+	}
+
+	if len(parts) == 1 {
+		mapping.Content = slices.Delete(mapping.Content, matchIdx, matchIdx+yamlMappingPairLen)
+		return true, nil
+	}
+
+	return deleteNestedYAMLEntry(mapping, matchIdx, parts)
+}
+
+func deleteNestedYAMLEntry(mapping *yaml.Node, matchIdx int, parts []string) (bool, error) {
+	vNode := mapping.Content[matchIdx+1]
+	if vNode.Kind == yaml.MappingNode {
+		changed, err := deleteMappingNode(vNode, parts[1:])
+		if err != nil || !changed {
+			return changed, err
+		}
+
+		if len(vNode.Content) == 0 && vNode.Anchor == "" {
+			mapping.Content = slices.Delete(mapping.Content, matchIdx, matchIdx+yamlMappingPairLen)
+		}
+
+		return true, nil
+	}
+
+	if vNode.Kind == yaml.AliasNode && vNode.Alias != nil {
+		return deleteAliasedYAMLEntry(mapping, matchIdx, vNode, parts)
+	}
+
+	if isYAMLNull(vNode) {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("%w: %q", ErrPathNotMapping, parts[0])
+}
+
+func deleteAliasedYAMLEntry(
+	mapping *yaml.Node,
+	matchIdx int,
+	vNode *yaml.Node,
+	parts []string,
+) (bool, error) {
+	target := vNode.Alias
+	for target.Kind == yaml.AliasNode && target.Alias != nil {
+		target = target.Alias
+	}
+
+	if isYAMLNull(target) {
+		return false, nil
+	}
+
+	if target.Kind != yaml.MappingNode {
+		return false, fmt.Errorf("%w: %q", ErrPathNotMapping, parts[0])
+	}
+
+	copied := copyAliasedMapping(target)
+
+	changed, err := deleteMappingNode(copied, parts[1:])
+	if err != nil || !changed {
+		return changed, err
+	}
+
+	if len(copied.Content) == 0 {
+		mapping.Content = slices.Delete(mapping.Content, matchIdx, matchIdx+yamlMappingPairLen)
+		return true, nil
+	}
+
+	copied.HeadComment = vNode.HeadComment
+	copied.LineComment = ""
+	copied.FootComment = vNode.FootComment
+	keyNode := mapping.Content[matchIdx]
+	keyNode.LineComment = strings.TrimSpace(keyNode.LineComment + "\n" + vNode.LineComment)
+	mapping.Content[matchIdx+1] = copied
+
+	return true, nil
 }
 
 func encodeYAMLDocument(doc *yaml.Node, indent int) ([]byte, *yaml.Node, error) {
