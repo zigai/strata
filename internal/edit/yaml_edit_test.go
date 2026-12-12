@@ -440,6 +440,10 @@ func TestUpdateYAMLKeepsDocumentMarkers(t *testing.T) {
 	}{
 		{"---\na: 1\n...\n", "---\na: 2\n...\n"},
 		{"# header\n---\na: 1\n...\n# footer\n", "# header\n---\na: 2\n...\n# footer\n"},
+		{
+			"# header 1\n\n# header 2\n---\n# body\na: 1\n...\n",
+			"# header 1\n\n# header 2\n---\n# body\na: 2\n...\n",
+		},
 		{"---\r\na: 1\r\n...\r\n", "---\r\na: 2\r\n...\r\n"},
 	} {
 		got, err := edit.UpdateYAML([]byte(tc.in), []string{"a"}, 2)

@@ -214,7 +214,10 @@ func detachDocumentComments(
 }
 
 func leadingCommentsBeforeStart(data []byte) string {
-	var kept []string
+	var (
+		kept  []string
+		blank bool
+	)
 
 	for line := range bytes.SplitAfterSeq(data, []byte("\n")) {
 		if isMarkerLine(line, "---") {
@@ -222,8 +225,16 @@ func leadingCommentsBeforeStart(data []byte) string {
 		}
 
 		trimmed := strings.TrimSpace(string(line))
-		if strings.HasPrefix(trimmed, "#") {
+		switch {
+		case strings.HasPrefix(trimmed, "#"):
+			if blank && len(kept) > 0 {
+				kept = append(kept, "")
+			}
+
 			kept = append(kept, trimmed)
+			blank = false
+		case trimmed == "":
+			blank = true
 		}
 	}
 
@@ -231,21 +242,63 @@ func leadingCommentsBeforeStart(data []byte) string {
 }
 
 func stripLeadingHeadComment(doc *yaml.Node, leading string) {
+	want := nonEmptyLines(leading)
+	if len(want) == 0 {
+		return
+	}
+
 	for _, node := range leadingHeadNodes(doc) {
 		if node.HeadComment == "" {
 			continue
 		}
 
-		if node.HeadComment == leading {
-			node.HeadComment = ""
-			return
-		}
-
-		if rest, ok := strings.CutPrefix(node.HeadComment, leading+"\n"); ok {
+		if rest, ok := trimLeadingCommentLines(node.HeadComment, want); ok {
 			node.HeadComment = rest
 			return
 		}
 	}
+}
+
+func nonEmptyLines(text string) []string {
+	var out []string
+
+	for line := range strings.SplitSeq(text, "\n") {
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+
+	return out
+}
+
+func trimLeadingCommentLines(comment string, want []string) (string, bool) {
+	lines := strings.Split(comment, "\n")
+	matched := 0
+	pos := 0
+
+	for pos < len(lines) && matched < len(want) {
+		if lines[pos] == "" {
+			pos++
+			continue
+		}
+
+		if lines[pos] != want[matched] {
+			return "", false
+		}
+
+		matched++
+		pos++
+	}
+
+	if matched < len(want) {
+		return "", false
+	}
+
+	for pos < len(lines) && lines[pos] == "" {
+		pos++
+	}
+
+	return strings.Join(lines[pos:], "\n"), true
 }
 
 func leadingHeadNodes(doc *yaml.Node) []*yaml.Node {
