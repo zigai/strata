@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/zigai/strata/internal/keypath"
 	"github.com/zigai/strata/internal/plan"
@@ -81,5 +82,70 @@ func TestFieldTypeFollowsMapsAndInlineMaps(t *testing.T) {
 
 	if _, err := plan.FieldType(reflect.TypeFor[lookupRoot](), "/labels/a/b"); err == nil {
 		t.Error("FieldType ran through an int map entry")
+	}
+}
+
+type textOnlyMode string
+
+func (m *textOnlyMode) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "fast", "safe":
+		*m = textOnlyMode(text)
+		return nil
+	default:
+		return errors.New("invalid mode")
+	}
+}
+
+func TestLeafForDurationsAndTextUnmarshalerTypes(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Timeouts []time.Duration `strata:"timeouts"`
+		Mode     textOnlyMode    `strata:"mode"`
+		Modes    []textOnlyMode  `strata:"modes"`
+	}
+
+	for key, want := range map[string]plan.Kind{
+		"timeouts": plan.KindDurationSlice,
+		"mode":     plan.KindText,
+		"modes":    plan.KindTextSlice,
+	} {
+		leaf, err := plan.LeafFor(reflect.TypeFor[config](), key)
+		if err != nil {
+			t.Fatalf("LeafFor(%q): %v", key, err)
+		}
+
+		if leaf.Kind != want {
+			t.Errorf("LeafFor(%q).Kind = %v, want %v", key, leaf.Kind, want)
+		}
+	}
+}
+
+func TestIsUnsetSecretCoversNonFlagSecretTypes(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Raw    []byte            `strata:"raw,secret"`
+		Tokens map[string]string `strata:"tokens,secret"`
+		Creds  any               `strata:"creds,secret"`
+	}
+
+	var empty config
+	for _, key := range []string{"raw", "tokens", "creds"} {
+		if !plan.IsUnsetSecret(reflect.ValueOf(empty), key) {
+			t.Errorf("IsUnsetSecret(empty, %q) = false, want true", key)
+		}
+	}
+
+	filled := config{
+		Raw:    []byte("secret"),
+		Tokens: map[string]string{"a": "b"},
+		Creds:  "secret",
+	}
+	for _, key := range []string{"raw", "tokens", "creds"} {
+		if plan.IsUnsetSecret(reflect.ValueOf(filled), key) {
+			t.Errorf("IsUnsetSecret(filled, %q) = true, want false", key)
+		}
 	}
 }

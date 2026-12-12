@@ -25,7 +25,10 @@ const (
 	shellCompletionFlag = "--generate-shell-completion"
 )
 
-var errSetArgs = errors.New("set requires a key and value")
+var (
+	errSetArgs        = errors.New("set requires a key and value")
+	errUnexpectedArgs = errors.New("command accepts no arguments")
+)
 
 type missingConfigError struct{ path string }
 
@@ -318,15 +321,17 @@ func (b *Binding[T]) ConfigCommand() *cli.Command {
 	set := b.configSetCommand()
 	init := b.configInitCommand()
 	path := b.configPathCommand()
-	b.skipped[set] = true
-	b.skipped[init] = true
-	b.skipped[path] = true
-
-	return &cli.Command{
+	config := &cli.Command{
 		Name:     "config",
 		Usage:    "Show and edit the configuration",
 		Commands: []*cli.Command{b.configShowCommand(), set, init, path},
 	}
+	b.skipped[config] = true
+	b.skipped[set] = true
+	b.skipped[init] = true
+	b.skipped[path] = true
+
+	return config
 }
 
 func (b *Binding[T]) configShowCommand() *cli.Command {
@@ -334,6 +339,10 @@ func (b *Binding[T]) configShowCommand() *cli.Command {
 		Name:  "show",
 		Usage: "Show every setting and where its value came from",
 		Action: func(_ context.Context, cmd *cli.Command) error {
+			if cmd.Args().Len() != 0 {
+				return fmt.Errorf("%w: %s", errUnexpectedArgs, cmd.Args().First())
+			}
+
 			for _, unknown := range b.meta.UnknownKeys() {
 				if _, err := fmt.Fprintf(
 					cmd.ErrWriter,
@@ -410,6 +419,10 @@ func (b *Binding[T]) configInitCommand() *cli.Command {
 		Name:  "init",
 		Usage: "Write a config file with every default filled in",
 		Action: func(_ context.Context, cmd *cli.Command) error {
+			if cmd.Args().Len() != 0 {
+				return fmt.Errorf("%w: %s", errUnexpectedArgs, cmd.Args().First())
+			}
+
 			path, err := b.Init()
 			if err != nil {
 				return err
@@ -429,6 +442,10 @@ func (b *Binding[T]) configPathCommand() *cli.Command {
 		Name:  "path",
 		Usage: "Show the config file path",
 		Action: func(_ context.Context, cmd *cli.Command) error {
+			if cmd.Args().Len() != 0 {
+				return fmt.Errorf("%w: %s", errUnexpectedArgs, cmd.Args().First())
+			}
+
 			resolved, err := b.EditPath()
 			if err != nil {
 				return err

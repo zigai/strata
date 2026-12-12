@@ -57,7 +57,11 @@ func decodeFlag(cmd *cli.Command, target *plan.Leaf, dst reflect.Value) error {
 		plan.KindFloat64,
 		plan.KindDuration:
 		return decodeNumeric(cmd, target, dst)
-	case plan.KindStringSlice, plan.KindIntSlice, plan.KindInt64Slice:
+	case plan.KindStringSlice,
+		plan.KindIntSlice,
+		plan.KindInt64Slice,
+		plan.KindDurationSlice,
+		plan.KindTextSlice:
 		return decodeSlice(cmd, target, dst)
 	case plan.KindUnsupported:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
@@ -98,7 +102,9 @@ func decodeNumeric(cmd *cli.Command, target *plan.Leaf, dst reflect.Value) error
 		plan.KindText,
 		plan.KindStringSlice,
 		plan.KindIntSlice,
-		plan.KindInt64Slice:
+		plan.KindInt64Slice,
+		plan.KindDurationSlice,
+		plan.KindTextSlice:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
 	default:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
@@ -123,7 +129,9 @@ func decodeSigned(cmd *cli.Command, target *plan.Leaf, dst reflect.Value) error 
 		plan.KindText,
 		plan.KindStringSlice,
 		plan.KindIntSlice,
-		plan.KindInt64Slice:
+		plan.KindInt64Slice,
+		plan.KindDurationSlice,
+		plan.KindTextSlice:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
 	default:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
@@ -147,7 +155,9 @@ func decodeUnsigned(cmd *cli.Command, target *plan.Leaf, dst reflect.Value) erro
 		plan.KindText,
 		plan.KindStringSlice,
 		plan.KindIntSlice,
-		plan.KindInt64Slice:
+		plan.KindInt64Slice,
+		plan.KindDurationSlice,
+		plan.KindTextSlice:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
 	default:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
@@ -171,7 +181,9 @@ func decodeFloat(cmd *cli.Command, target *plan.Leaf, dst reflect.Value) error {
 		plan.KindText,
 		plan.KindStringSlice,
 		plan.KindIntSlice,
-		plan.KindInt64Slice:
+		plan.KindInt64Slice,
+		plan.KindDurationSlice,
+		plan.KindTextSlice:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
 	default:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, target.FieldName)
@@ -186,6 +198,10 @@ func decodeSlice(cmd *cli.Command, target *plan.Leaf, dst reflect.Value) error {
 		return plan.AssignSlice(dst, reflect.ValueOf(cmd.IntSlice(target.FlagName)))
 	case plan.KindInt64Slice:
 		return plan.AssignSlice(dst, reflect.ValueOf(cmd.Int64Slice(target.FlagName)))
+	case plan.KindDurationSlice:
+		return plan.AssignDurationSlice(dst, cmd.StringSlice(target.FlagName))
+	case plan.KindTextSlice:
+		return plan.AssignTextSlice(dst, cmd.StringSlice(target.FlagName))
 	case plan.KindUnsupported,
 		plan.KindString,
 		plan.KindBool,

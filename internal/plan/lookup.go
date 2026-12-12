@@ -33,40 +33,9 @@ type Leaf struct {
 // run through nested and promoted structs, but not through maps or sequences,
 // which have no fixed field to bind.
 func LeafFor(root reflect.Type, dotted string) (Leaf, error) {
-	key, err := keypath.Parse(dotted)
+	key, index, field, secret, err := lookupStructField(root, dotted)
 	if err != nil {
 		return Leaf{}, err
-	}
-
-	if root.Kind() != reflect.Struct {
-		return Leaf{}, fmt.Errorf("%w: %s", ErrNotStruct, root)
-	}
-
-	var (
-		index  []int
-		field  reflect.StructField
-		secret bool
-	)
-
-	current := root
-	for token := range key.Tokens() {
-		if !layout.IsNestedStructType(current) {
-			return Leaf{}, fmt.Errorf(`%w "%s"`, errUnknownKey, keypath.Format(key))
-		}
-
-		found, ok := layout.Of(deref(current)).Field(token)
-		if !ok {
-			return Leaf{}, fmt.Errorf(`%w "%s"`, errUnknownKey, keypath.Format(key))
-		}
-
-		index = append(index, found.Index...)
-		field = found.Member.Field
-		secret = secret || found.Secret
-		current = field.Type
-	}
-
-	if layout.IsNestedStructType(current) {
-		return Leaf{}, fmt.Errorf(`%w "%s"`, errUnknownKey, keypath.Format(key))
 	}
 
 	kind, leaf, err := Classify(field.Type)
@@ -124,14 +93,73 @@ func FieldType(root reflect.Type, key jsontext.Pointer) (reflect.Type, error) {
 }
 
 func IsUnsetSecret(root reflect.Value, key string) bool {
-	target, err := LeafFor(root.Type(), key)
-	if err != nil || !target.IsSecret {
+	if !root.IsValid() || root.Kind() != reflect.Struct {
 		return false
 	}
 
-	field, ok := ResolveField(root, target.IndexPath)
+	_, index, _, secret, err := lookupStructField(root.Type(), key)
+	if err != nil || !secret {
+		return false
+	}
+
+	field, ok := ResolveField(root, index)
 
 	return !ok || field.IsZero()
+}
+
+func lookupStructField(
+	root reflect.Type,
+	dotted string,
+) (jsontext.Pointer, []int, reflect.StructField, bool, error) {
+	key, err := keypath.Parse(dotted)
+	if err != nil {
+		return "", nil, reflect.StructField{}, false, err
+	}
+
+	if root.Kind() != reflect.Struct {
+		return "", nil, reflect.StructField{}, false, fmt.Errorf("%w: %s", ErrNotStruct, root)
+	}
+
+	var (
+		index  []int
+		field  reflect.StructField
+		secret bool
+	)
+
+	current := root
+	for token := range key.Tokens() {
+		if !layout.IsNestedStructType(current) {
+			return "", nil, reflect.StructField{}, false, fmt.Errorf(
+				`%w "%s"`,
+				errUnknownKey,
+				keypath.Format(key),
+			)
+		}
+
+		found, ok := layout.Of(deref(current)).Field(token)
+		if !ok {
+			return "", nil, reflect.StructField{}, false, fmt.Errorf(
+				`%w "%s"`,
+				errUnknownKey,
+				keypath.Format(key),
+			)
+		}
+
+		index = append(index, found.Index...)
+		field = found.Member.Field
+		secret = secret || found.Secret
+		current = field.Type
+	}
+
+	if layout.IsNestedStructType(current) {
+		return "", nil, reflect.StructField{}, false, fmt.Errorf(
+			`%w "%s"`,
+			errUnknownKey,
+			keypath.Format(key),
+		)
+	}
+
+	return key, index, field, secret, nil
 }
 
 func childType(typ reflect.Type, token string) (reflect.Type, bool) {

@@ -521,3 +521,81 @@ func TestCobraConfigCommandRejectsUnknownSubcommand(t *testing.T) {
 		t.Fatalf("bare config returned %v, want nil", err)
 	}
 }
+
+type validatedLevel string
+
+func (l *validatedLevel) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "info", "debug":
+		*l = validatedLevel(text)
+		return nil
+	default:
+		return errors.New("unknown level")
+	}
+}
+
+func TestCobraFlagsDecodeDurationSlicesAndTextUnmarshaler(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Timeouts []time.Duration  `strata:"timeouts"`
+		Level    validatedLevel   `strata:"level"`
+		Levels   []validatedLevel `strata:"levels"`
+		RawKey   []byte           `strata:"raw_key,secret"`
+	}
+
+	var (
+		cfg config
+		out bytes.Buffer
+	)
+
+	root := &cobra.Command{Use: bridgetest.AppName, SilenceErrors: true, SilenceUsage: true}
+	root.SetOut(&out)
+	root.SetErr(io.Discard)
+
+	b := stratacobra.Bind(root, &cfg, strata.WithoutFileDiscovery())
+	b.Flag(root.PersistentFlags(), "timeouts", "timeouts")
+	b.Flag(root.PersistentFlags(), "level", "level")
+	b.Flag(root.PersistentFlags(), "levels", "levels")
+	root.AddCommand(b.ConfigCommand())
+
+	root.SetArgs([]string{
+		"--timeouts", "5s,7d",
+		"--level", "debug",
+		"--levels", "info,debug",
+		"config", "show",
+	})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	wantTimeouts := []time.Duration{5 * time.Second, 7 * 24 * time.Hour}
+	if !slices.Equal(cfg.Timeouts, wantTimeouts) {
+		t.Errorf("Timeouts = %v, want %v", cfg.Timeouts, wantTimeouts)
+	}
+
+	if cfg.Level != "debug" || !slices.Equal(cfg.Levels, []validatedLevel{"info", "debug"}) {
+		t.Errorf("Level=%q Levels=%v, want debug [info debug]", cfg.Level, cfg.Levels)
+	}
+
+	if !strings.Contains(out.String(), "raw_key") || !strings.Contains(out.String(), "(unset)") {
+		t.Errorf("config show output = %q, want raw_key shown as (unset)", out.String())
+	}
+
+	var badCfg config
+
+	badRoot := &cobra.Command{
+		Use:           bridgetest.AppName,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE:          noop,
+	}
+	badBind := stratacobra.Bind(badRoot, &badCfg, strata.WithoutFileDiscovery())
+	badBind.Flag(badRoot.Flags(), "level", "level")
+	badRoot.SetArgs([]string{"--level", "bogus"})
+
+	if err := badRoot.Execute(); err == nil {
+		t.Fatal("invalid text-only flag value succeeded, want error")
+	}
+}

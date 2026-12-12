@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
+
+	"github.com/zigai/strata/internal/duration"
 )
 
 var ErrValueOverflow = errors.New("value does not fit the destination field")
@@ -82,6 +85,10 @@ func EncodeLeaf(dst reflect.Value, src reflect.Value, kind Kind) error {
 		return nil
 	case KindStringSlice, KindIntSlice, KindInt64Slice:
 		return CloneSlice(dst, src)
+	case KindDurationSlice:
+		return encodeDurationSlice(dst, src)
+	case KindTextSlice:
+		return encodeTextSlice(dst, src)
 	default:
 		return fmt.Errorf("%w: %s", ErrUnsupportedFieldType, src.Type())
 	}
@@ -204,6 +211,64 @@ func AssignSlice(dst reflect.Value, src reflect.Value) error {
 	}
 
 	dst.Set(out)
+
+	return nil
+}
+
+func AssignDurationSlice(dst reflect.Value, values []string) error {
+	out := reflect.MakeSlice(dst.Type(), len(values), len(values))
+
+	for i, raw := range values {
+		parsed, err := duration.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("item %d: %w", i+1, err)
+		}
+
+		out.Index(i).SetInt(int64(parsed))
+	}
+
+	dst.Set(out)
+
+	return nil
+}
+
+func AssignTextSlice(dst reflect.Value, values []string) error {
+	out := reflect.MakeSlice(dst.Type(), len(values), len(values))
+
+	for i, raw := range values {
+		if err := UnmarshalLeaf(out.Index(i), raw); err != nil {
+			return fmt.Errorf("item %d: %w", i+1, err)
+		}
+	}
+
+	dst.Set(out)
+
+	return nil
+}
+
+func encodeDurationSlice(dst reflect.Value, src reflect.Value) error {
+	out := make([]string, src.Len())
+	for i := range src.Len() {
+		out[i] = time.Duration(src.Index(i).Int()).String()
+	}
+
+	dst.Set(reflect.ValueOf(out))
+
+	return nil
+}
+
+func encodeTextSlice(dst reflect.Value, src reflect.Value) error {
+	out := make([]string, src.Len())
+	for i := range src.Len() {
+		text, err := MarshalLeaf(src.Index(i))
+		if err != nil {
+			return err
+		}
+
+		out[i] = text
+	}
+
+	dst.Set(reflect.ValueOf(out))
 
 	return nil
 }

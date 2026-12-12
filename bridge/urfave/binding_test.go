@@ -436,3 +436,116 @@ func TestUrfaveCanceledContextSkipsLoadAndAction(t *testing.T) {
 		)
 	}
 }
+
+func TestUrfaveConfigSkipsLoadOnBareConfigAndRejectsExtraArgs(t *testing.T) {
+	t.Parallel()
+
+	badPath := filepath.Join(t.TempDir(), "broken.toml")
+	if err := os.WriteFile(badPath, []byte("port = [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg bridgetest.Config
+
+	b := strataurfave.Bind(&cfg, strata.WithPath(badPath), strata.WithFormats("toml"))
+	root := &cli.Command{
+		Name:      bridgetest.AppName,
+		Before:    b.Before,
+		Writer:    io.Discard,
+		ErrWriter: io.Discard,
+		Commands:  []*cli.Command{b.ConfigCommand()},
+	}
+
+	if err := root.Run(t.Context(), []string{bridgetest.AppName, "config"}); err != nil {
+		t.Fatalf("bare config with broken file returned %v, want nil", err)
+	}
+
+	goodPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(goodPath, []byte("port = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sub := range []string{"show", "init", "path"} {
+		t.Run(sub, func(t *testing.T) {
+			t.Parallel()
+
+			var subCfg bridgetest.Config
+
+			sb := strataurfave.Bind(&subCfg, strata.WithPath(goodPath), strata.WithFormats("toml"))
+			subRoot := &cli.Command{
+				Name:      bridgetest.AppName,
+				Before:    sb.Before,
+				Writer:    io.Discard,
+				ErrWriter: io.Discard,
+				Commands:  []*cli.Command{sb.ConfigCommand()},
+			}
+
+			if err := subRoot.Run(
+				t.Context(),
+				[]string{bridgetest.AppName, "config", sub, "extra"},
+			); err == nil {
+				t.Fatalf("config %s extra returned nil, want error", sub)
+			}
+		})
+	}
+}
+
+type urfaveValidatedLevel string
+
+func (l *urfaveValidatedLevel) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "info", "debug":
+		*l = urfaveValidatedLevel(text)
+		return nil
+	default:
+		return errors.New("unknown level")
+	}
+}
+
+func TestUrfaveFlagsDecodeDurationSlicesAndTextUnmarshaler(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Timeouts []time.Duration        `strata:"timeouts"`
+		Level    urfaveValidatedLevel   `strata:"level"`
+		Levels   []urfaveValidatedLevel `strata:"levels"`
+	}
+
+	var cfg config
+
+	b := strataurfave.Bind(&cfg, strata.WithoutFileDiscovery())
+	root := &cli.Command{
+		Name:      bridgetest.AppName,
+		Before:    b.Before,
+		Writer:    io.Discard,
+		ErrWriter: io.Discard,
+		Flags: []cli.Flag{
+			b.Flag("timeouts", "timeouts"),
+			b.Flag("level", "level"),
+			b.Flag("levels", "levels"),
+		},
+		Action: noop,
+	}
+
+	args := []string{
+		bridgetest.AppName,
+		"--timeouts", "5s",
+		"--timeouts", "7d",
+		"--level", "debug",
+		"--levels", "info",
+		"--levels", "debug",
+	}
+	if err := root.Run(t.Context(), args); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	wantTimeouts := []time.Duration{5 * time.Second, 7 * 24 * time.Hour}
+	if !slices.Equal(cfg.Timeouts, wantTimeouts) {
+		t.Errorf("Timeouts = %v, want %v", cfg.Timeouts, wantTimeouts)
+	}
+
+	if cfg.Level != "debug" ||
+		!slices.Equal(cfg.Levels, []urfaveValidatedLevel{"info", "debug"}) {
+		t.Errorf("Level=%q Levels=%v, want debug [info debug]", cfg.Level, cfg.Levels)
+	}
+}

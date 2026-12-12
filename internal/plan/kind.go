@@ -35,6 +35,10 @@ const (
 	KindIntSlice
 
 	KindInt64Slice
+
+	KindDurationSlice
+
+	KindTextSlice
 )
 
 var (
@@ -62,19 +66,21 @@ var (
 	}
 
 	storageTypes = map[Kind]reflect.Type{
-		KindText:        reflect.TypeFor[string](),
-		KindString:      reflect.TypeFor[string](),
-		KindBool:        reflect.TypeFor[bool](),
-		KindInt:         reflect.TypeFor[int](),
-		KindInt64:       reflect.TypeFor[int64](),
-		KindUint:        reflect.TypeFor[uint](),
-		KindUint64:      reflect.TypeFor[uint64](),
-		KindFloat32:     reflect.TypeFor[float32](),
-		KindFloat64:     reflect.TypeFor[float64](),
-		KindDuration:    reflect.TypeFor[time.Duration](),
-		KindStringSlice: reflect.TypeFor[[]string](),
-		KindIntSlice:    reflect.TypeFor[[]int](),
-		KindInt64Slice:  reflect.TypeFor[[]int64](),
+		KindText:          reflect.TypeFor[string](),
+		KindString:        reflect.TypeFor[string](),
+		KindBool:          reflect.TypeFor[bool](),
+		KindInt:           reflect.TypeFor[int](),
+		KindInt64:         reflect.TypeFor[int64](),
+		KindUint:          reflect.TypeFor[uint](),
+		KindUint64:        reflect.TypeFor[uint64](),
+		KindFloat32:       reflect.TypeFor[float32](),
+		KindFloat64:       reflect.TypeFor[float64](),
+		KindDuration:      reflect.TypeFor[time.Duration](),
+		KindStringSlice:   reflect.TypeFor[[]string](),
+		KindIntSlice:      reflect.TypeFor[[]int](),
+		KindInt64Slice:    reflect.TypeFor[[]int64](),
+		KindDurationSlice: reflect.TypeFor[[]string](),
+		KindTextSlice:     reflect.TypeFor[[]string](),
 	}
 )
 
@@ -94,16 +100,12 @@ func Classify(typ reflect.Type) (Kind, reflect.Type, error) {
 		)
 	}
 
-	if implementsTextCodec(typ) {
-		if leaf.PkgPath() == "github.com/zigai/strata" && leaf.Name() == "Duration" {
-			return KindDuration, leaf, nil
-		}
-
-		return KindText, leaf, nil
+	if isDurationType(leaf) {
+		return KindDuration, leaf, nil
 	}
 
-	if leaf == reflect.TypeFor[time.Duration]() {
-		return KindDuration, leaf, nil
+	if implementsTextUnmarshaler(typ) {
+		return KindText, leaf, nil
 	}
 
 	if leaf.Kind() == reflect.Slice {
@@ -130,27 +132,44 @@ func StorageTypeFor(kind Kind, leaf reflect.Type) reflect.Type {
 }
 
 func classifySlice(leaf reflect.Type) (Kind, reflect.Type, error) {
-	if kind, ok := sliceElementKinds[leaf.Elem().Kind()]; ok {
+	elem := leaf.Elem()
+	if elem.Kind() == reflect.Pointer {
+		return KindUnsupported, nil, fmt.Errorf(
+			"%w: slice element type %s has no flag mapping",
+			ErrUnsupportedFieldType,
+			elem,
+		)
+	}
+
+	if isDurationType(elem) {
+		return KindDurationSlice, leaf, nil
+	}
+
+	if implementsTextUnmarshaler(elem) {
+		return KindTextSlice, leaf, nil
+	}
+
+	if kind, ok := sliceElementKinds[elem.Kind()]; ok {
 		return kind, leaf, nil
 	}
 
 	return KindUnsupported, nil, fmt.Errorf(
 		"%w: slice element type %s has no flag mapping",
 		ErrUnsupportedFieldType,
-		leaf.Elem(),
+		elem,
 	)
 }
 
-// The marshaler lets a flag carry a default; the unmarshaler decodes parsed
-// text into the field.
-func implementsTextCodec(typ reflect.Type) bool {
-	marshaler := reflect.TypeFor[encoding.TextMarshaler]()
-	unmarshaler := reflect.TypeFor[encoding.TextUnmarshaler]()
+func isDurationType(typ reflect.Type) bool {
+	return typ == reflect.TypeFor[time.Duration]() ||
+		typ.PkgPath() == "github.com/zigai/strata" && typ.Name() == "Duration"
+}
 
+func implementsTextUnmarshaler(typ reflect.Type) bool {
+	unmarshaler := reflect.TypeFor[encoding.TextUnmarshaler]()
 	if typ.Kind() == reflect.Pointer {
-		return typ.Implements(marshaler) && typ.Implements(unmarshaler)
+		return typ.Implements(unmarshaler)
 	}
 
-	return (typ.Implements(marshaler) || reflect.PointerTo(typ).Implements(marshaler)) &&
-		reflect.PointerTo(typ).Implements(unmarshaler)
+	return reflect.PointerTo(typ).Implements(unmarshaler)
 }

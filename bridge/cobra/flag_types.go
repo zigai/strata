@@ -32,7 +32,11 @@ func bindFlag(destination *pflag.FlagSet, p *pendingFlag) error {
 		plan.KindFloat64,
 		plan.KindDuration:
 		return bindNumericFlag(destination, p)
-	case plan.KindStringSlice, plan.KindIntSlice, plan.KindInt64Slice:
+	case plan.KindStringSlice,
+		plan.KindIntSlice,
+		plan.KindInt64Slice,
+		plan.KindDurationSlice,
+		plan.KindTextSlice:
 		return bindSliceFlag(destination, p)
 	case plan.KindUnsupported:
 		return fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, p.target.FieldName)
