@@ -2,6 +2,7 @@ package strata_test
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -311,5 +312,30 @@ func TestSaveTOMLLeavesInlineEntriesOfUnsetFieldsOut(t *testing.T) {
 			got.Port,
 			got.Extra,
 		)
+	}
+}
+
+func TestSaveTOMLRoundTripsMaxFloat32(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Max float32 `toml:"max"`
+		Min float32 `toml:"min"`
+	}
+
+	want := config{Max: math.MaxFloat32, Min: -math.MaxFloat32}
+	path := filepath.Join(t.TempDir(), "config.toml")
+
+	if err := strata.Save(path, want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, err := strata.Load[config](strata.WithPath(path), strata.WithFormats(tomlFormat))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if got != want {
+		t.Fatalf("loaded = %+v, want %+v", got, want)
 	}
 }

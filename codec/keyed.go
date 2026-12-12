@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -56,6 +57,7 @@ type mirrorMode struct {
 	Format             string
 	OmitSecrets        bool
 	StringifyDurations bool
+	WidenMaxFloat32    bool
 }
 
 type structMirrorBuilder struct {
@@ -84,13 +86,19 @@ func (mode mirrorMode) needsValues() bool {
 // writes a struct with an inline map as a table its entries join, and the
 // fields promoted through a nil pointer are left out.
 func (mode mirrorMode) needsValuesFor(typ reflect.Type) bool {
-	return mode.needsValues() || mode.Format == "toml" && holdsStruct(typ, nil, hasRest) ||
+	return mode.needsValues() ||
+		mode.Format == "toml" && holdsStruct(typ, nil, hasRest) ||
+		mode.WidenMaxFloat32 && holdsTOMLFloat32(typ, nil) ||
 		holdsStruct(typ, nil, promotesThroughPointer)
 }
 
 func (mode mirrorMode) preservesValue(value reflect.Value) bool {
 	if mode.StringifyDurations && value.Type() == reflect.TypeFor[time.Duration]() {
 		return true
+	}
+
+	if mode.Format == "toml" && value.Kind() == reflect.Float32 && !describesItself(value.Type()) {
+		return false
 	}
 
 	if describesItself(value.Type()) {
@@ -103,21 +111,36 @@ func (mode mirrorMode) preservesValue(value reflect.Value) bool {
 func OmitSecrets(value any, format string) (any, error) {
 	return keyedValueMode(
 		value,
-		mirrorMode{Format: format, OmitSecrets: true, StringifyDurations: false},
+		mirrorMode{
+			Format:             format,
+			OmitSecrets:        true,
+			StringifyDurations: false,
+			WidenMaxFloat32:    false,
+		},
 	)
 }
 
 func keyedValue(value any, format string) (any, error) {
 	return keyedValueMode(
 		value,
-		mirrorMode{Format: format, OmitSecrets: false, StringifyDurations: false},
+		mirrorMode{
+			Format:             format,
+			OmitSecrets:        false,
+			StringifyDurations: false,
+			WidenMaxFloat32:    false,
+		},
 	)
 }
 
 func keyedTOMLValue(value any) (any, error) {
 	return keyedValueMode(
 		value,
-		mirrorMode{Format: "toml", OmitSecrets: false, StringifyDurations: true},
+		mirrorMode{
+			Format:             "toml",
+			OmitSecrets:        false,
+			StringifyDurations: true,
+			WidenMaxFloat32:    false,
+		},
 	)
 }
 
@@ -132,6 +155,10 @@ func keyedValueMode(value any, mode mirrorMode) (any, error) {
 	}
 
 	src := reflect.ValueOf(value)
+	if mode.Format == "toml" && holdsTOMLFloat32(src.Type(), nil) && hasTOMLMaxFloat32(src, nil) {
+		mode.WidenMaxFloat32 = true
+	}
+
 	if mode.needsValuesFor(src.Type()) ||
 		isRecursive(src.Type(), nil) && !describesItself(src.Type()) {
 		converted, err := convertRecursiveKeyed(src, mode, make(map[keyedVisit]bool))
@@ -162,6 +189,8 @@ func mirrorOfMode(typ reflect.Type, mode mirrorMode) *keyedMirror {
 	switch {
 	case mode.StringifyDurations && typ == reflect.TypeFor[time.Duration]():
 		mirror = &keyedMirror{typ: reflect.TypeFor[string](), paths: nil, mode: mode}
+	case mode.Format == "toml" && typ.Kind() == reflect.String && typ.Implements(textMarshalerType):
+		mirror = &keyedMirror{typ: reflect.TypeFor[tomlTextValue](), paths: nil, mode: mode}
 	case describesItself(typ) || isRecursive(typ, nil):
 		mirror = &keyedMirror{typ: nil, paths: nil, mode: mode}
 	case mode.Format == "yaml" && typ.Kind() == reflect.String:
@@ -359,6 +388,9 @@ func convertKeyed(src reflect.Value, mirror *keyedMirror) reflect.Value {
 	switch mirror.typ {
 	case reflect.TypeFor[string]():
 		return reflect.ValueOf(time.Duration(src.Int()).String())
+	case reflect.TypeFor[tomlTextValue]():
+		marshaler, _ := reflect.TypeAssert[encoding.TextMarshaler](src)
+		return reflect.ValueOf(tomlTextValue{value: marshaler})
 	case reflect.TypeFor[yamlString]():
 		return reflect.ValueOf(yamlString(src.String()))
 	}
@@ -515,6 +547,12 @@ func convertRecursiveContainer(
 		return convertRecursiveMap(src, mode, active)
 	case reflect.String:
 		return convertKeyed(src, mirrorOfMode(src.Type(), mode)), nil
+	case reflect.Float32:
+		if mode.Format == "toml" && math.Abs(src.Float()) == math.MaxFloat32 {
+			return reflect.ValueOf(src.Float()), nil
+		}
+
+		return src, nil
 	case reflect.Invalid,
 		reflect.Bool,
 		reflect.Int,
@@ -528,7 +566,6 @@ func convertRecursiveContainer(
 		reflect.Uint32,
 		reflect.Uint64,
 		reflect.Uintptr,
-		reflect.Float32,
 		reflect.Float64,
 		reflect.Complex64,
 		reflect.Complex128,
@@ -936,6 +973,99 @@ func holdsStruct(typ reflect.Type, path []reflect.Type, match func(reflect.Type)
 
 func hasRest(typ reflect.Type) bool {
 	return layout.Of(typ).Rest != nil
+}
+
+func holdsTOMLFloat32(typ reflect.Type, path []reflect.Type) bool {
+	if slices.Contains(path, typ) {
+		return false
+	}
+
+	path = append(path, typ)
+
+	if describesItself(typ) {
+		return typ.Kind() == reflect.Interface
+	}
+
+	//nolint:exhaustive // only float32 and containers that may hold one need value conversion
+	switch typ.Kind() {
+	case reflect.Float32, reflect.Interface:
+		return true
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		return holdsTOMLFloat32(typ.Elem(), path)
+	case reflect.Struct:
+		for _, field := range layout.Of(typ).Fields {
+			if holdsTOMLFloat32(field.Member.Field.Type, path) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func hasTOMLMaxFloat32(v reflect.Value, seen map[keyedVisit]bool) bool {
+	if !v.IsValid() {
+		return false
+	}
+
+	if v.Kind() == reflect.Float32 {
+		return !describesItself(v.Type()) && math.Abs(v.Float()) == math.MaxFloat32
+	}
+
+	if v.Kind() == reflect.Interface {
+		return !v.IsNil() && hasTOMLMaxFloat32(v.Elem(), seen)
+	}
+
+	if describesItself(v.Type()) {
+		return false
+	}
+
+	return hasTOMLMaxFloat32Container(v, seen)
+}
+
+func hasTOMLMaxFloat32Container(v reflect.Value, seen map[keyedVisit]bool) bool {
+	//nolint:exhaustive // only containers can hold a float32
+	switch v.Kind() {
+	case reflect.Pointer:
+		return hasTOMLMaxFloat32Pointer(v, seen)
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			if hasTOMLMaxFloat32(v.Index(i), seen) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for iter := v.MapRange(); iter.Next(); {
+			if hasTOMLMaxFloat32(iter.Value(), seen) {
+				return true
+			}
+		}
+	case reflect.Struct:
+		for _, field := range layout.Of(v.Type()).Fields {
+			if f, err := v.FieldByIndexErr(field.Index); err == nil && hasTOMLMaxFloat32(f, seen) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func hasTOMLMaxFloat32Pointer(v reflect.Value, seen map[keyedVisit]bool) bool {
+	if v.IsNil() {
+		return false
+	}
+
+	visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: 0}
+	if seen == nil {
+		seen = make(map[keyedVisit]bool)
+	} else if seen[visit] {
+		return false
+	}
+
+	seen[visit] = true
+
+	return hasTOMLMaxFloat32(v.Elem(), seen)
 }
 
 func promotesThroughPointer(typ reflect.Type) bool {

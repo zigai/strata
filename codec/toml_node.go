@@ -1,9 +1,11 @@
 package codec
 
 import (
+	"encoding"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,7 +17,11 @@ import (
 	"github.com/zigai/strata/internal/duration"
 )
 
-var tomlLeafTypes sync.Map // reflect.Type -> reflect.Type
+var (
+	tomlLeafTypes sync.Map // reflect.Type -> reflect.Type
+
+	errTOMLTextString = errors.New("expected a string value")
+)
 
 type tomlNode struct {
 	value any
@@ -105,6 +111,14 @@ func (n tomlNode) decode(target reflect.Value) error {
 		return nil
 	}
 
+	if n.decodesText(typ) {
+		return n.decodeText(target)
+	}
+
+	if n.decodeScalar(target) {
+		return nil
+	}
+
 	encoded, err := toml.Marshal(map[string]any{"value": n.value})
 	if err != nil {
 		return fmt.Errorf("toml marshal: %w", err)
@@ -118,6 +132,157 @@ func (n tomlNode) decode(target reflect.Value) error {
 	}
 
 	target.Set(holder.Elem().Field(0))
+
+	return nil
+}
+
+// decodeScalar assigns standard TOML scalar values directly without
+// re-marshaling and re-unmarshaling through go-toml. Mismatches and overflows
+// return false so the go-toml holder produces its standard error.
+func (n tomlNode) decodeScalar(target reflect.Value) bool {
+	if n.value == nil {
+		return false
+	}
+
+	//nolint:exhaustive // non-scalar kinds fall back to the go-toml holder
+	switch target.Kind() {
+	case reflect.String:
+		s, ok := n.value.(string)
+		if ok {
+			target.SetString(s)
+		}
+
+		return ok
+	case reflect.Bool:
+		b, ok := n.value.(bool)
+		if ok {
+			target.SetBool(b)
+		}
+
+		return ok
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return assignTOMLInt(target, n.value)
+	case reflect.Uint,
+		reflect.Uint8,
+		reflect.Uint16,
+		reflect.Uint32,
+		reflect.Uint64,
+		reflect.Uintptr:
+		return assignTOMLUint(target, n.value)
+	case reflect.Float32, reflect.Float64:
+		return assignTOMLFloat(target, n.value)
+	case reflect.Struct:
+		val := reflect.ValueOf(n.value)
+		if val.Type() == target.Type() {
+			target.Set(val)
+			return true
+		}
+
+		return false
+	default:
+		return false
+	}
+}
+
+func assignTOMLInt(target reflect.Value, raw any) bool {
+	i, ok := raw.(int64)
+	if ok && !target.OverflowInt(i) {
+		target.SetInt(i)
+		return true
+	}
+
+	return false
+}
+
+func assignTOMLUint(target reflect.Value, raw any) bool {
+	switch v := raw.(type) {
+	case int64:
+		if v >= 0 && !target.OverflowUint(uint64(v)) {
+			target.SetUint(uint64(v))
+			return true
+		}
+	case uint64:
+		if !target.OverflowUint(v) {
+			target.SetUint(v)
+			return true
+		}
+	}
+
+	return false
+}
+
+func assignTOMLFloat(target reflect.Value, raw any) bool {
+	var f float64
+
+	switch v := raw.(type) {
+	case float64:
+		f = v
+	case int64:
+		f = float64(v)
+	default:
+		return false
+	}
+
+	if target.Kind() == reflect.Float32 && !math.IsInf(f, 0) && !math.IsNaN(f) &&
+		math.Abs(f) > math.MaxFloat32 {
+		return false
+	}
+
+	target.SetFloat(f)
+
+	return true
+}
+
+func (n tomlNode) decodesText(typ reflect.Type) bool {
+	if !n.decodesItself(typ) {
+		return false
+	}
+
+	base := derefType(typ)
+	switch base {
+	case timeType,
+		reflect.TypeFor[toml.LocalDateTime](),
+		reflect.TypeFor[toml.LocalDate](),
+		reflect.TypeFor[toml.LocalTime]():
+		return false
+	default:
+		return true
+	}
+}
+
+func (n tomlNode) decodeText(target reflect.Value) error {
+	typ := target.Type()
+
+	raw, ok := n.value.(string)
+	if !ok {
+		return fmt.Errorf("%w for %s, got %T", errTOMLTextString, typ, n.value)
+	}
+
+	if typ.Kind() == reflect.Pointer {
+		candidate := reflect.New(typ.Elem())
+		if !target.IsNil() {
+			candidate.Elem().Set(target.Elem())
+		}
+
+		unmarshaler, _ := reflect.TypeAssert[encoding.TextUnmarshaler](candidate)
+		if err := unmarshaler.UnmarshalText([]byte(raw)); err != nil {
+			return err //nolint:wrapcheck // the overlay attributes it to a key
+		}
+
+		target.Set(candidate)
+
+		return nil
+	}
+
+	candidate := reflect.New(typ)
+	candidate.Elem().Set(target)
+
+	unmarshaler, _ := reflect.TypeAssert[encoding.TextUnmarshaler](candidate)
+	if err := unmarshaler.UnmarshalText([]byte(raw)); err != nil {
+		return err //nolint:wrapcheck // the overlay attributes it to a key
+	}
+
+	target.Set(candidate.Elem())
 
 	return nil
 }

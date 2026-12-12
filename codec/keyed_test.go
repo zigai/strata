@@ -1226,3 +1226,87 @@ func TestOmitSecretsPreservesNilRepresentation(t *testing.T) {
 		}
 	}
 }
+
+type strictTextString string
+
+func (s strictTextString) MarshalText() ([]byte, error) {
+	return []byte("wire:" + string(s)), nil
+}
+
+func (s *strictTextString) UnmarshalText(text []byte) error {
+	rest, ok := strings.CutPrefix(string(text), "wire:")
+	if !ok {
+		return errors.New("missing wire: prefix")
+	}
+
+	*s = strictTextString(rest)
+
+	return nil
+}
+
+func TestTOMLHonorsTextMarshalerAndUnmarshalerOnStringAndIntTypes(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Name  strictTextString `toml:"name"`
+		Level keyedLevel       `toml:"level"`
+	}
+
+	encoded, err := codec.NewTOML().Encode(config{Name: "alpha", Level: 1})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	if !strings.Contains(string(encoded), "wire:alpha") {
+		t.Fatalf("encoded = %q, want wire:alpha from MarshalText", encoded)
+	}
+
+	var got config
+	if err := codec.NewTOML().Decode(encoded, &got); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+
+	if got.Name != "alpha" || got.Level != 1 {
+		t.Fatalf("decoded = %+v, want {Name:alpha Level:1}", got)
+	}
+
+	var badString config
+	if err := codec.NewTOML().Decode([]byte("name = \"raw\"\n"), &badString); err == nil {
+		t.Fatal("Decode accepted string rejected by UnmarshalText")
+	}
+
+	var badInt config
+	if err := codec.NewTOML().Decode([]byte("level = 1\n"), &badInt); err == nil {
+		t.Fatal("Decode accepted integer for int-kind TextUnmarshaler")
+	}
+}
+
+func TestTOMLEncodeRejectsNilMapAndSliceValues(t *testing.T) {
+	t.Parallel()
+
+	type nilMapAny struct {
+		A map[string]any `toml:"a"`
+	}
+
+	type nilMapPtr struct {
+		P map[string]*int `toml:"p"`
+	}
+
+	type nilSlicePtr struct {
+		L []*int `toml:"l"`
+	}
+
+	for name, val := range map[string]any{
+		"nil interface in map": nilMapAny{A: map[string]any{"z": nil}},
+		"nil pointer in map":   nilMapPtr{P: map[string]*int{"z": nil}},
+		"nil pointer in slice": nilSlicePtr{L: []*int{nil}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if data, err := codec.NewTOML().Encode(val); err == nil {
+				t.Fatalf("Encode(%s) = %q, want error", name, data)
+			}
+		})
+	}
+}
