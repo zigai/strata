@@ -19,7 +19,8 @@ import (
 var ErrInvalid = errors.New("invalid configuration layout")
 
 var (
-	structs sync.Map // reflect.Type -> *Struct
+	structs   sync.Map // reflect.Type -> *Struct
+	validated sync.Map // reflect.Type -> validationResult
 
 	selfEncoders = [...]reflect.Type{
 		reflect.TypeFor[encoding.TextMarshaler](),
@@ -64,6 +65,10 @@ type Struct struct {
 	err     error
 }
 
+type validationResult struct {
+	err error
+}
+
 type candidate struct {
 	field Field
 	depth int
@@ -101,7 +106,15 @@ func (s *Struct) Err() error { return s.err }
 // Validate checks the layout of typ and of every struct type reachable through
 // its fields, pointers, slices, arrays, and maps.
 func Validate(typ reflect.Type) error {
-	return validate(typ, make(map[reflect.Type]bool))
+	if cached, ok := validated.Load(typ); ok {
+		res, _ := cached.(validationResult)
+		return res.err
+	}
+
+	err := validate(typ, make(map[reflect.Type]bool))
+	validated.Store(typ, validationResult{err: err})
+
+	return err
 }
 
 // MembersOf lists the members a struct type declares, in declaration order.
