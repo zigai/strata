@@ -224,3 +224,41 @@ func TestDiscoverSystemLayerSearchesConfigDirsInOrder(t *testing.T) {
 		t.Fatalf("layers = %+v, want %+v", layers, want)
 	}
 }
+
+func TestDiscoverIgnoresRelativeXDGPaths(t *testing.T) {
+	if filepath.Separator == '\\' {
+		t.Skip("skipping XDG test on Windows")
+	}
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	relUser := filepath.Join(root, "rel-user")
+	relSys := filepath.Join(root, "rel-sys")
+	absSys := filepath.Join(root, "abs-sys")
+
+	homeConfig := writeLayerFile(t, filepath.Join(home, ".config"), "config.toml")
+	writeLayerFile(t, relUser, "config.toml")
+	writeLayerFile(t, relSys, "config.toml")
+	absSysConfig := writeLayerFile(t, absSys, "config.toml")
+
+	t.Chdir(root)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "rel-user")
+	t.Setenv("XDG_CONFIG_DIRS", "rel-sys:"+absSys)
+
+	layers, err := cascade.Discover(cascade.DiscoverOptions{
+		AppName:    "testapp",
+		Extensions: []string{".toml"},
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+
+	want := []cascade.Layer{
+		{Source: cascade.SourceSystem, Path: absSysConfig},
+		{Source: cascade.SourceUser, Path: homeConfig},
+	}
+	if !reflect.DeepEqual(layers, want) {
+		t.Fatalf("layers = %+v, want %+v", layers, want)
+	}
+}

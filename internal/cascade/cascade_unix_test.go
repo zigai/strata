@@ -66,3 +66,44 @@ func TestDiscoverSkipsNonRegularLayerFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverExplicitPathRejectsFIFO(t *testing.T) {
+	t.Parallel()
+
+	for _, optional := range []bool{false, true} {
+		name := "required"
+		if optional {
+			name = "optional"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fifo := filepath.Join(t.TempDir(), "config.toml")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatalf("Mkfifo: %v", err)
+			}
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := cascade.Discover(cascade.DiscoverOptions{
+					ExplicitPath:  fifo,
+					OptionalPath:  optional,
+					SkipDiscovery: true,
+					Extensions:    []string{".toml"},
+				})
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("Discover(optional=%t) on FIFO returned nil, want error", optional)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("Discover(optional=%t) blocked on FIFO", optional)
+			}
+		})
+	}
+}

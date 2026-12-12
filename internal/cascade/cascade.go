@@ -27,6 +27,7 @@ var ErrPathIsDirectory = errors.New("explicit configuration path is a directory"
 var (
 	errNoConfigFormat = errors.New("no configuration format is enabled")
 	errNoHome         = errors.New("home directory is not available")
+	errPathNotRegular = errors.New("explicit configuration path is not a regular file")
 )
 
 type Layer struct {
@@ -110,7 +111,7 @@ func userConfigBase() (string, error) {
 		if base := os.Getenv("APPDATA"); base != "" {
 			return base, nil
 		}
-	} else if base := os.Getenv("XDG_CONFIG_HOME"); base != "" {
+	} else if base := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(base) {
 		return base, nil
 	}
 
@@ -165,6 +166,10 @@ func discoverExplicitLayer(opts DiscoverOptions) ([]Layer, error) {
 		return nil, fmt.Errorf("%w: %s", ErrPathIsDirectory, opts.ExplicitPath)
 	}
 
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", errPathNotRegular, opts.ExplicitPath)
+	}
+
 	return []Layer{
 		{
 			Source: SourceFile,
@@ -197,7 +202,7 @@ func discoverSystemLayer(appName string, exts []string) string {
 
 	for _, dir := range candidates {
 		trimmed := strings.TrimSpace(dir)
-		if trimmed == "" {
+		if trimmed == "" || !filepath.IsAbs(trimmed) {
 			continue
 		}
 
