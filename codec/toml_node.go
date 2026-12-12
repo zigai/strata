@@ -41,6 +41,10 @@ func (n tomlNode) kind() nodeKind {
 func (n tomlNode) line() int { return 0 }
 
 func (n tomlNode) decodesItself(typ reflect.Type) bool {
+	if typ.Kind() == reflect.Interface {
+		return false
+	}
+
 	return typ.Implements(textUnmarshalerType) ||
 		reflect.PointerTo(typ).Implements(textUnmarshalerType)
 }
@@ -258,13 +262,21 @@ func (n tomlNode) decodeText(target reflect.Value) error {
 		return fmt.Errorf("%w for %s, got %T", errTOMLTextString, typ, n.value)
 	}
 
-	if typ.Kind() == reflect.Pointer {
+	if typ.Kind() == reflect.Pointer && typ.Implements(textUnmarshalerType) {
 		candidate := reflect.New(typ.Elem())
 		if !target.IsNil() {
 			candidate.Elem().Set(target.Elem())
 		}
 
-		unmarshaler, _ := reflect.TypeAssert[encoding.TextUnmarshaler](candidate)
+		if candidate.Type() != typ {
+			candidate = candidate.Convert(typ)
+		}
+
+		unmarshaler, ok := reflect.TypeAssert[encoding.TextUnmarshaler](candidate)
+		if !ok {
+			return fmt.Errorf("%w for %s, got %T", errTOMLTextString, typ, n.value)
+		}
+
 		if err := unmarshaler.UnmarshalText([]byte(raw)); err != nil {
 			return err //nolint:wrapcheck // the overlay attributes it to a key
 		}
@@ -277,7 +289,11 @@ func (n tomlNode) decodeText(target reflect.Value) error {
 	candidate := reflect.New(typ)
 	candidate.Elem().Set(target)
 
-	unmarshaler, _ := reflect.TypeAssert[encoding.TextUnmarshaler](candidate)
+	unmarshaler, ok := reflect.TypeAssert[encoding.TextUnmarshaler](candidate)
+	if !ok {
+		return fmt.Errorf("%w for %s, got %T", errTOMLTextString, typ, n.value)
+	}
+
 	if err := unmarshaler.UnmarshalText([]byte(raw)); err != nil {
 		return err //nolint:wrapcheck // the overlay attributes it to a key
 	}

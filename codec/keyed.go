@@ -993,10 +993,15 @@ func holdsTOMLFloat32(typ reflect.Type, path []reflect.Type) bool {
 	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
 		return holdsTOMLFloat32(typ.Elem(), path)
 	case reflect.Struct:
-		for _, field := range layout.Of(typ).Fields {
+		structLayout := layout.Of(typ)
+		for _, field := range structLayout.Fields {
 			if holdsTOMLFloat32(field.Member.Field.Type, path) {
 				return true
 			}
+		}
+
+		if structLayout.Rest != nil && holdsTOMLFloat32(structLayout.Rest.Member.Field.Type, path) {
+			return true
 		}
 	}
 
@@ -1028,24 +1033,18 @@ func hasTOMLMaxFloat32Container(v reflect.Value, seen map[keyedVisit]bool) bool 
 	switch v.Kind() {
 	case reflect.Pointer:
 		return hasTOMLMaxFloat32Pointer(v, seen)
-	case reflect.Slice, reflect.Array:
+	case reflect.Slice:
+		return hasTOMLMaxFloat32Slice(v, seen)
+	case reflect.Array:
 		for i := range v.Len() {
 			if hasTOMLMaxFloat32(v.Index(i), seen) {
 				return true
 			}
 		}
 	case reflect.Map:
-		for iter := v.MapRange(); iter.Next(); {
-			if hasTOMLMaxFloat32(iter.Value(), seen) {
-				return true
-			}
-		}
+		return hasTOMLMaxFloat32Map(v, seen)
 	case reflect.Struct:
-		for _, field := range layout.Of(v.Type()).Fields {
-			if f, err := v.FieldByIndexErr(field.Index); err == nil && hasTOMLMaxFloat32(f, seen) {
-				return true
-			}
-		}
+		return hasTOMLMaxFloat32Struct(v, seen)
 	}
 
 	return false
@@ -1056,16 +1055,85 @@ func hasTOMLMaxFloat32Pointer(v reflect.Value, seen map[keyedVisit]bool) bool {
 		return false
 	}
 
-	visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: 0}
+	nextSeen, visited := markTOMLFloat32Visit(seen, v, 0)
+	if visited {
+		return false
+	}
+
+	return hasTOMLMaxFloat32(v.Elem(), nextSeen)
+}
+
+func hasTOMLMaxFloat32Slice(v reflect.Value, seen map[keyedVisit]bool) bool {
+	if v.IsNil() {
+		return false
+	}
+
+	nextSeen, visited := markTOMLFloat32Visit(seen, v, v.Len())
+	if visited {
+		return false
+	}
+
+	for i := range v.Len() {
+		if hasTOMLMaxFloat32(v.Index(i), nextSeen) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasTOMLMaxFloat32Map(v reflect.Value, seen map[keyedVisit]bool) bool {
+	if v.IsNil() {
+		return false
+	}
+
+	nextSeen, visited := markTOMLFloat32Visit(seen, v, 0)
+	if visited {
+		return false
+	}
+
+	for iter := v.MapRange(); iter.Next(); {
+		if hasTOMLMaxFloat32(iter.Value(), nextSeen) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasTOMLMaxFloat32Struct(v reflect.Value, seen map[keyedVisit]bool) bool {
+	structLayout := layout.Of(v.Type())
+	for _, field := range structLayout.Fields {
+		if f, err := v.FieldByIndexErr(field.Index); err == nil && hasTOMLMaxFloat32(f, seen) {
+			return true
+		}
+	}
+
+	if structLayout.Rest != nil {
+		if f, err := v.FieldByIndexErr(structLayout.Rest.Index); err == nil &&
+			hasTOMLMaxFloat32(f, seen) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func markTOMLFloat32Visit(
+	seen map[keyedVisit]bool,
+	v reflect.Value,
+	length int,
+) (map[keyedVisit]bool, bool) {
+	visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: length}
 	if seen == nil {
 		seen = make(map[keyedVisit]bool)
 	} else if seen[visit] {
-		return false
+		return seen, true
 	}
 
 	seen[visit] = true
 
-	return hasTOMLMaxFloat32(v.Elem(), seen)
+	return seen, false
 }
 
 func promotesThroughPointer(typ reflect.Type) bool {

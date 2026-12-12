@@ -126,7 +126,7 @@ func validateTOMLIndirect(v reflect.Value, active map[keyedVisit]bool) error {
 		if active == nil {
 			active = make(map[keyedVisit]bool)
 		} else if active[visit] {
-			return nil
+			return errCyclicConfigurationValue
 		}
 
 		active[visit] = true
@@ -145,7 +145,7 @@ func validateTOMLMap(v reflect.Value, active map[keyedVisit]bool) error {
 	if active == nil {
 		active = make(map[keyedVisit]bool)
 	} else if active[visit] {
-		return nil
+		return errCyclicConfigurationValue
 	}
 
 	active[visit] = true
@@ -170,7 +170,7 @@ func validateTOMLSequence(v reflect.Value, active map[keyedVisit]bool) error {
 		if active == nil {
 			active = make(map[keyedVisit]bool)
 		} else if active[visit] {
-			return nil
+			return errCyclicConfigurationValue
 		}
 
 		active[visit] = true

@@ -1,7 +1,9 @@
 package codec_test
 
 import (
+	"encoding"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"reflect"
@@ -1308,5 +1310,75 @@ func TestTOMLEncodeRejectsNilMapAndSliceValues(t *testing.T) {
 				t.Fatalf("Encode(%s) = %q, want error", name, data)
 			}
 		})
+	}
+}
+
+func TestTOMLDecodesTextUnmarshalerInterface(t *testing.T) {
+	t.Parallel()
+
+	type ifaceConfig struct {
+		Value encoding.TextUnmarshaler `toml:"value"`
+	}
+
+	var nilTarget ifaceConfig
+	if err := codec.NewTOML().Decode([]byte("value = \"wire:a\"\n"), &nilTarget); !errors.Is(
+		err,
+		codec.ErrMalformed,
+	) {
+		t.Fatalf("Decode into nil interface error = %v, want ErrMalformed", err)
+	}
+
+	var concrete strictTextString
+
+	seeded := ifaceConfig{Value: &concrete}
+	if err := codec.NewTOML().Decode([]byte("value = \"wire:ok\"\n"), &seeded); err != nil {
+		t.Fatalf("Decode into seeded interface: %v", err)
+	}
+
+	got, ok := seeded.Value.(*strictTextString)
+	if !ok || got == nil || *got != "ok" {
+		t.Fatalf("seeded.Value = %#v, want *strictTextString(\"ok\")", seeded.Value)
+	}
+}
+
+func TestTOMLEncodeHandlesCyclicContainersAndInlineMaxFloat32(t *testing.T) {
+	t.Parallel()
+
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+
+	if _, err := codec.NewTOML().Encode(cyclicMap); err == nil {
+		t.Fatal("Encode(cyclicMap) succeeded, want error")
+	}
+
+	cyclicSlice := make([]any, 1)
+	cyclicSlice[0] = cyclicSlice
+
+	if _, err := codec.NewTOML().Encode(map[string]any{"s": cyclicSlice}); err == nil {
+		t.Fatal("Encode(cyclicSlice) succeeded, want error")
+	}
+
+	type inlineFloats struct {
+		Name  string               `toml:"name"`
+		Extra map[string][]float32 `strata:",inline"`
+	}
+
+	input := inlineFloats{
+		Name:  "ok",
+		Extra: map[string][]float32{"vals": {math.MaxFloat32}},
+	}
+
+	encoded, err := codec.NewTOML().Encode(input)
+	if err != nil {
+		t.Fatalf("Encode inline MaxFloat32: %v", err)
+	}
+
+	var got inlineFloats
+	if err := codec.NewTOML().Decode(encoded, &got); err != nil {
+		t.Fatalf("Decode inline MaxFloat32: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, input) {
+		t.Fatalf("round-trip = %+v, want %+v", got, input)
 	}
 }
