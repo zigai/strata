@@ -4,7 +4,6 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"reflect"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -284,15 +283,14 @@ func TestSetDefaultsKeepsPrivateInitializationOfParentAllocatedStructs(t *testin
 	}
 }
 
-type countedDatabase struct{ Port int }
-
-//nolint:gochecknoglobals // counts calls on a type only one test uses
-var countedDatabaseCalls atomic.Int32
+type countedDatabase struct {
+	Port  int
+	calls int
+}
 
 func (d *countedDatabase) SetDefaults() {
 	d.Port = 5432
-
-	countedDatabaseCalls.Add(1)
+	d.calls++
 }
 
 type sharedHolder struct{ DB *countedDatabase }
@@ -312,9 +310,8 @@ func TestSetDefaultsRunsOnceOnStructsTheParentShares(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	calls := countedDatabaseCalls.Load()
-	if cfg.Holder.DB != cfg.DB || calls != 1 || cfg.DB.Port != 5432 {
+	if cfg.Holder.DB != cfg.DB || cfg.DB.calls != 1 || cfg.DB.Port != 5432 {
 		t.Errorf("db = %+v after %d calls, shared = %t; want one call on one database",
-			*cfg.DB, calls, cfg.Holder.DB == cfg.DB)
+			*cfg.DB, cfg.DB.calls, cfg.Holder.DB == cfg.DB)
 	}
 }
