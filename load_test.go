@@ -951,16 +951,54 @@ type outerWithUnexportedEmbed struct {
 	Host string `strata:"host"`
 }
 
+type embeddedNestedDefaults struct {
+	Timeout int `strata:"timeout"`
+}
+
+func (e *embeddedNestedDefaults) SetDefaults() { e.Timeout = 30 }
+
+type embeddedWithNested struct {
+	embeddedDefaults
+
+	Nested embeddedNestedDefaults `strata:"nested"`
+}
+
+type outerWithOwnAndUnexportedDefaults struct {
+	embeddedWithNested
+
+	Host string `strata:"host"`
+}
+
+func (o *outerWithOwnAndUnexportedDefaults) SetDefaults() { o.Host = "override" }
+
 func TestSetDefaultsRunsOnUnexportedEmbeddedStruct(t *testing.T) {
 	t.Parallel()
 
-	got, err := strata.Load[outerWithUnexportedEmbed]()
+	got, meta, err := strata.LoadWithMetadata[outerWithUnexportedEmbed]()
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("LoadWithMetadata: %v", err)
 	}
 
 	if got.Port != 4242 {
 		t.Fatalf("port = %d, want 4242 from the embedded SetDefaults", got.Port)
+	}
+
+	origin, ok := meta.Where("port")
+	if !ok || origin.Source != strata.SourceDefault || origin.RawValue != "4242" {
+		t.Fatalf("Where(port) = %+v, %t; want default 4242", origin, ok)
+	}
+
+	outer, outerMeta, err := strata.LoadWithMetadata[outerWithOwnAndUnexportedDefaults]()
+	if err != nil {
+		t.Fatalf("LoadWithMetadata(outer): %v", err)
+	}
+
+	if outer.Port != 4242 || outer.Nested.Timeout != 30 || outer.Host != "override" {
+		t.Fatalf("outer = %+v, want port=4242 timeout=30 host=override", outer)
+	}
+
+	if o, ok := outerMeta.Where("nested.timeout"); !ok || o.RawValue != "30" {
+		t.Fatalf("Where(nested.timeout) = %+v, %t; want 30", o, ok)
 	}
 }
 
