@@ -42,23 +42,34 @@ func TestReadJoinsNestedKeys(t *testing.T) {
 	}
 }
 
-func TestReadReportsLinesForYAMLOnly(t *testing.T) {
+func TestReadReportsLinesForAllBuiltInFormats(t *testing.T) {
 	t.Parallel()
 
 	yamlRecords := collect(t, "server:\n  port: 8080\nname: app\n", ".yaml")
-
 	if got := yamlRecords["/server/port"].Line; got != 2 {
 		t.Errorf("YAML server.port line = %d, want 2", got)
 	}
 
-	for _, format := range []string{".toml", ".json"} {
-		body := map[string]string{
-			".toml": "name = \"app\"\n",
-			".json": `{"name": "app"}`,
-		}[format]
+	jsonRecords := collect(t, nested, ".json")
+	if got := jsonRecords["/server/port"].Line; got != 2 {
+		t.Errorf("JSON server.port line = %d, want 2", got)
+	}
 
-		if got := collect(t, body, format)["/name"].Line; got != 0 {
-			t.Errorf("%s reported line %d, want 0", format, got)
+	if got := jsonRecords["/name"].Line; got != 3 {
+		t.Errorf("JSON name line = %d, want 3", got)
+	}
+
+	tomlDoc := "name = \"app\"\n\n[server]\nport = 8080\n\n[[nodes]]\nhost = \"a\"\n\n[[nodes]]\nhost = \"b\"\n"
+	tomlRecords := collect(t, tomlDoc, ".toml")
+
+	for key, want := range map[jsontext.Pointer]int{
+		"/name":         1,
+		"/server/port":  4,
+		"/nodes/0/host": 7,
+		"/nodes/1/host": 10,
+	} {
+		if got := tomlRecords[key].Line; got != want {
+			t.Errorf("TOML %s line = %d, want %d", key, got, want)
 		}
 	}
 
@@ -122,12 +133,12 @@ func TestReadIdentifiesAnUnknownFormat(t *testing.T) {
 	}
 }
 
-func TestReadAutodetectedJSONHasNoLine(t *testing.T) {
+func TestReadAutodetectedJSONReportsLine(t *testing.T) {
 	t.Parallel()
 
-	if record := collect(t, nested, ".custom")["/server/port"]; record.Line != 0 ||
+	if record := collect(t, nested, ".custom")["/server/port"]; record.Line != 2 ||
 		record.RawValue != "8080" {
-		t.Fatalf("JSON origin = %+v, want value 8080 without a line", record)
+		t.Fatalf("JSON origin = %+v, want value 8080 on line 2", record)
 	}
 }
 

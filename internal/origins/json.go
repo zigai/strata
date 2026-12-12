@@ -2,50 +2,105 @@ package origins
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"maps"
 	"slices"
 	"strconv"
 )
 
+type jsonEntry struct {
+	name   string
+	line   int
+	offset int64
+	raw    jsontext.Value
+}
+
 // Decoding a number into any routes it through float64 and loses digits.
 // Read the original JSON text directly to preserve values such as 9007199254740993.
 func readJSON(data []byte, emit func(Record)) bool {
-	var document map[string]jsontext.Value
-
-	if err := json.Unmarshal(data, &document); err != nil {
+	var root jsontext.Value
+	if err := json.Unmarshal(data, &root); err != nil || root.Kind() != '{' {
 		return false
 	}
 
-	walkJSONObject(document, "", emit)
+	start := int64(len(data) - len(bytes.TrimLeft(data, " \t\r\n")))
+	walkJSONObject(data, start, root, "", emit)
 
 	return true
 }
 
 func walkJSONObject(
-	document map[string]jsontext.Value,
+	document []byte,
+	baseOffset int64,
+	raw jsontext.Value,
 	prefix jsontext.Pointer,
 	emit func(Record),
 ) {
-	for _, key := range slices.Sorted(maps.Keys(document)) {
-		walkJSONValue(document[key], prefix.AppendToken(key), emit)
+	decoder := jsontext.NewDecoder(bytes.NewReader(raw))
+	if _, err := decoder.ReadToken(); err != nil {
+		return
+	}
+
+	var entries []jsonEntry
+
+	for decoder.PeekKind() != jsontext.KindEndObject {
+		token, err := decoder.ReadToken()
+		if err != nil {
+			return
+		}
+
+		name := token.String()
+		keyLine := lineAtOffset(document, baseOffset+decoder.InputOffset())
+
+		value, err := decoder.ReadValue()
+		if err != nil {
+			return
+		}
+
+		end := decoder.InputOffset()
+		start := end - int64(len(value))
+		entries = append(entries, jsonEntry{
+			name:   name,
+			line:   keyLine,
+			offset: baseOffset + start,
+			raw:    raw[start:end],
+		})
+	}
+
+	slices.SortFunc(entries, func(a, b jsonEntry) int {
+		return cmp.Compare(a.name, b.name)
+	})
+
+	for _, entry := range entries {
+		walkJSONValue(
+			document,
+			entry.offset,
+			entry.line,
+			entry.raw,
+			prefix.AppendToken(entry.name),
+			emit,
+		)
 	}
 }
 
-func walkJSONValue(raw jsontext.Value, key jsontext.Pointer, emit func(Record)) {
-	if isJSONObject(raw) {
-		var nested map[string]jsontext.Value
-		if err := json.Unmarshal(raw, &nested); err == nil && len(nested) > 0 {
-			walkJSONObject(nested, key, emit)
-			return
-		}
+func walkJSONValue(
+	document []byte,
+	offset int64,
+	line int,
+	raw jsontext.Value,
+	key jsontext.Pointer,
+	emit func(Record),
+) {
+	if isJSONObject(raw) && hasJSONMembers(raw) {
+		walkJSONObject(document, offset, raw, key, emit)
+		return
 	}
 
 	trimmed := bytes.TrimSpace(raw)
 	emit(Record{
 		Key:        key,
-		Line:       0,
+		Line:       line,
 		RawValue:   renderJSONValue(raw),
 		IsMapping:  isJSONObject(raw),
 		IsTemplate: false,
@@ -55,17 +110,66 @@ func walkJSONValue(raw jsontext.Value, key jsontext.Pointer, emit func(Record)) 
 		return
 	}
 
-	var items []jsontext.Value
-	if err := json.Unmarshal(raw, &items); err != nil {
+	walkJSONArray(document, offset, raw, key, emit)
+}
+
+func walkJSONArray(
+	document []byte,
+	baseOffset int64,
+	raw jsontext.Value,
+	prefix jsontext.Pointer,
+	emit func(Record),
+) {
+	decoder := jsontext.NewDecoder(bytes.NewReader(raw))
+	if _, err := decoder.ReadToken(); err != nil {
 		return
 	}
 
-	for index, item := range items {
-		item = bytes.TrimSpace(item)
-		if len(item) > 0 && (item[0] == '{' || item[0] == '[') {
-			walkJSONValue(item, key.AppendToken(strconv.Itoa(index)), emit)
+	for index := 0; decoder.PeekKind() != jsontext.KindEndArray; index++ {
+		item, err := decoder.ReadValue()
+		if err != nil {
+			return
+		}
+
+		end := decoder.InputOffset()
+		start := end - int64(len(item))
+		slice := raw[start:end]
+		trimmed := bytes.TrimSpace(slice)
+
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			itemOffset := baseOffset + start
+			itemLine := lineAtOffset(document, itemOffset)
+			walkJSONValue(
+				document,
+				itemOffset,
+				itemLine,
+				slice,
+				prefix.AppendToken(strconv.Itoa(index)),
+				emit,
+			)
 		}
 	}
+}
+
+func hasJSONMembers(raw jsontext.Value) bool {
+	decoder := jsontext.NewDecoder(bytes.NewReader(raw))
+	if _, err := decoder.ReadToken(); err != nil {
+		return false
+	}
+
+	return decoder.PeekKind() != jsontext.KindEndObject
+}
+
+func lineAtOffset(document []byte, offset int64) int {
+	if offset < 0 {
+		offset = 0
+	}
+
+	if offset > int64(len(document)) {
+		offset = int64(len(document))
+	}
+
+	return 1 + bytes.Count(document[:offset], []byte("\n"))
 }
 
 func renderJSONValue(raw jsontext.Value) string {

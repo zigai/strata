@@ -8,7 +8,7 @@ import (
 type Record struct {
 	Key jsontext.Pointer
 
-	// Only the YAML reader populates Line; TOML and JSON report zero.
+	// Line is the 1-based line number where the key was defined, or 0 when unavailable.
 	Line int
 
 	RawValue string
