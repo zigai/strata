@@ -1,6 +1,7 @@
 package edit_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -53,5 +54,38 @@ func TestUpdateJSONKeepsValuesAndIndentation(t *testing.T) {
 
 	if !strings.Contains(got, "    \"server\": {") {
 		t.Errorf("the source indentation was not reproduced:\n%s", got)
+	}
+}
+
+func TestUpdateJSONRejectsNonObjectRoot(t *testing.T) {
+	t.Parallel()
+
+	for _, doc := range []string{`[1, 2]`, `"hello"`, `42`, `true`} {
+		if _, err := edit.UpdateJSON(
+			[]byte(doc),
+			[]string{"a"},
+			1,
+		); !errors.Is(
+			err,
+			edit.ErrRootNotMapping,
+		) {
+			t.Errorf("UpdateJSON(%s) err = %v, want ErrRootNotMapping", doc, err)
+		}
+	}
+}
+
+func TestUpdateJSONKeepsCRLFLineEndings(t *testing.T) {
+	t.Parallel()
+
+	const document = "{\r\n  \"a\": 1,\r\n  \"b\": 2\r\n}\r\n"
+
+	updated, err := edit.UpdateJSON([]byte(document), []string{"a"}, 3)
+	if err != nil {
+		t.Fatalf("UpdateJSON: %v", err)
+	}
+
+	const want = "{\r\n  \"a\": 3,\r\n  \"b\": 2\r\n}\r\n"
+	if string(updated) != want {
+		t.Fatalf("UpdateJSON = %q, want %q", updated, want)
 	}
 }

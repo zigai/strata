@@ -21,10 +21,23 @@ func UpdateJSON(data []byte, parts []string, value any) ([]byte, error) {
 		return nil, keypath.ErrEmpty
 	}
 
+	var raw jsontext.Value
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+
 	var root map[string]jsontext.Value
 
-	if err := json.Unmarshal(data, &root); err != nil {
-		return nil, fmt.Errorf("parse json: %w", err)
+	//nolint:exhaustive // all other JSON kinds are non-object roots
+	switch raw.Kind() {
+	case '{':
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return nil, fmt.Errorf("parse json: %w", err)
+		}
+	case 'n':
+		root = make(map[string]jsontext.Value)
+	default:
+		return nil, ErrRootNotMapping
 	}
 
 	if root == nil {
@@ -47,7 +60,7 @@ func UpdateJSON(data []byte, parts []string, value any) ([]byte, error) {
 		return nil, fmt.Errorf("marshal updated json: %w", err)
 	}
 
-	return append(updated, '\n'), nil
+	return withLineEndings(append(updated, '\n'), data), nil
 }
 
 func setNested(
