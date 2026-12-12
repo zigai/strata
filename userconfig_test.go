@@ -89,9 +89,27 @@ func TestEditPathRejectsFormatsWritersCannotUse(t *testing.T) {
 		strata.WithCodec("custom", codec.NewTOML()),
 	}
 
-	_, err := strata.EditPath(opts...)
-	if !errors.Is(err, strata.ErrUnsupportedFormat) || !strings.Contains(err.Error(), ".custom") {
-		t.Fatalf("custom codec edit path error = %v, want ErrUnsupportedFormat for .custom", err)
+	path, err := strata.EditPath(opts...)
+	if path != "" || !errors.Is(err, strata.ErrUnsupportedFormat) ||
+		!strings.Contains(err.Error(), ".custom") {
+		t.Fatalf(
+			"custom codec edit path = (%q, %v), want (\"\", ErrUnsupportedFormat for .custom)",
+			path,
+			err,
+		)
+	}
+
+	explicitPath, err := strata.EditPath(
+		strata.WithPath(filepath.Join(base, "explicit.custom")),
+		strata.WithFormats("custom"),
+		strata.WithCodec("custom", codec.NewTOML()),
+	)
+	if explicitPath != "" || !errors.Is(err, strata.ErrUnsupportedFormat) {
+		t.Fatalf(
+			"explicit custom codec edit path = (%q, %v), want (\"\", ErrUnsupportedFormat)",
+			explicitPath,
+			err,
+		)
 	}
 
 	appDir := filepath.Join(base, "sample")

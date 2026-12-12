@@ -31,7 +31,11 @@ func EditPath(opts ...Option) (string, error) {
 	}
 
 	if options.explicitPath != "" {
-		return options.explicitPath, editableFormatError(options, options.explicitPath)
+		if err := editableFormatError(options, options.explicitPath); err != nil {
+			return "", err
+		}
+
+		return options.explicitPath, nil
 	}
 
 	if options.withoutFileDiscovery || options.appName == "" {
@@ -43,7 +47,11 @@ func EditPath(opts ...Option) (string, error) {
 		return "", err
 	}
 
-	return path, editableFormatError(options, path)
+	if err := editableFormatError(options, path); err != nil {
+		return "", err
+	}
+
+	return path, nil
 }
 
 // editableFormatError rejects a path whose format no writer implements. Loading
