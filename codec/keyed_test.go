@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/zigai/strata/codec"
+	"github.com/zigai/strata/internal/keyed"
 
 	"gopkg.in/yaml.v3"
 )
@@ -501,7 +502,7 @@ func TestOmitSecretsRetainsCustomZeroInJSONInterface(t *testing.T) {
 		Node any `json:",omitzero"`
 	}{Node: zeroKeyedValue{HTTPPort: -1}}
 
-	template, err := codec.OmitSecrets(value, "json")
+	template, err := keyed.OmitSecrets(value, "json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1212,7 +1213,7 @@ func TestOmitSecretsPreservesNilRepresentation(t *testing.T) {
 	var pointer *keyedConfig
 	for _, format := range []string{"json", "yaml", "toml"} {
 		for _, value := range []any{nil, pointer} {
-			got, err := codec.OmitSecrets(value, format)
+			got, err := keyed.OmitSecrets(value, format)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1380,5 +1381,43 @@ func TestTOMLEncodeHandlesCyclicContainersAndInlineMaxFloat32(t *testing.T) {
 
 	if !reflect.DeepEqual(got, input) {
 		t.Fatalf("round-trip = %+v, want %+v", got, input)
+	}
+}
+
+func TestTOMLDecodeErrorsReportLineNumbers(t *testing.T) {
+	t.Parallel()
+
+	type server struct {
+		Port int `toml:"port"`
+	}
+
+	type config struct {
+		Name   string `toml:"name"`
+		Server server `toml:"server"`
+	}
+
+	doc := "name = \"ok\"\n\n[server]\nport = \"not-an-int\"\n"
+
+	var got config
+
+	err := codec.NewTOML().Decode([]byte(doc), &got)
+
+	keyErr, ok := errors.AsType[*codec.KeyError](err)
+	if !ok || keyErr.Key != "server.port" || keyErr.Line != 4 {
+		t.Fatalf("Decode error = %v, want KeyError for server.port on line 4", err)
+	}
+
+	type scalarServer struct {
+		Name   string `toml:"name"`
+		Server int    `toml:"server"`
+	}
+
+	var gotScalar scalarServer
+
+	dottedErr := codec.NewTOML().Decode([]byte("name = \"ok\"\n\nserver.port = 8080\n"), &gotScalar)
+
+	dottedKeyErr, ok := errors.AsType[*codec.KeyError](dottedErr)
+	if !ok || dottedKeyErr.Key != "server" || dottedKeyErr.Line != 3 {
+		t.Fatalf("dotted parent Decode error = %v, want KeyError for server on line 3", dottedErr)
 	}
 }

@@ -574,6 +574,7 @@ func TestNilDecodersPanic(t *testing.T) {
 		name     string
 		register func()
 	}{
+		{"WithCodec", func() { strata.WithCodec(".custom", nil) }},
 		{"WithDecoder", func() { strata.WithDecoder(".custom", nil) }},
 		{"WithTypedDecoder", func() { strata.WithTypedDecoder[formatsTestConfig](".custom", nil) }},
 	} {

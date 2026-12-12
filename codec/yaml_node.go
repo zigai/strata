@@ -17,6 +17,8 @@ import (
 var (
 	errYAMLDuplicateKey = errors.New("mapping key already defined")
 	errYAMLMerge        = errors.New("map merge requires a mapping or a sequence of mappings")
+
+	yamlUnmarshalerType = reflect.TypeFor[yaml.Unmarshaler]()
 )
 
 type yamlNode struct {
@@ -58,8 +60,18 @@ func (n yamlNode) items() []overlayNode {
 	return items
 }
 
+func yamlDecodesItself(typ reflect.Type) bool {
+	for _, iface := range []reflect.Type{textUnmarshalerType, yamlUnmarshalerType} {
+		if typ.Implements(iface) || reflect.PointerTo(typ).Implements(iface) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (n yamlNode) decodesItself(typ reflect.Type) bool {
-	return decodesItself(typ) || typ.Kind() == reflect.Pointer && decodesItself(typ.Elem())
+	return yamlDecodesItself(typ) || typ.Kind() == reflect.Pointer && yamlDecodesItself(typ.Elem())
 }
 
 // decode hands a leaf to yaml.v3, which reports each failure with its line.

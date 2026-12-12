@@ -10,9 +10,9 @@ import (
 	"os"
 	"reflect"
 
-	"github.com/zigai/strata/codec"
 	"github.com/zigai/strata/internal/atomicfile"
 	"github.com/zigai/strata/internal/defaulter"
+	"github.com/zigai/strata/internal/keyed"
 	"github.com/zigai/strata/internal/layout"
 )
 
@@ -22,70 +22,44 @@ const jsonSchemaProperty = "$schema"
 // overwriting was not requested.
 var ErrFileExists = errors.New("configuration file already exists")
 
-type initOptions struct {
-	schemaURL string
-	overwrite bool
-	load      []Option
-}
-
-// InitOption configures [Init].
-type InitOption func(*initOptions)
-
 // WithSchemaURL sets the schema URL that [Init] writes into the generated
 // template for editors and language servers.
-func WithSchemaURL(url string) InitOption {
-	return func(opts *initOptions) {
+func WithSchemaURL(url string) Option {
+	return func(opts *loadOptions) {
 		opts.schemaURL = url
 	}
 }
 
-// WithOverwrite sets whether [Init] may replace an existing configuration file.
-// The default is false, which reports an existing file as [ErrFileExists].
-func WithOverwrite(overwrite bool) InitOption {
-	return func(opts *initOptions) {
-		opts.overwrite = overwrite
-	}
-}
-
-// WithLoadOptions passes the options the file is loaded with to [Init], so
-// the target's extension may name a [WithFormatAlias] alias of a built-in
-// format. Other load options are ignored.
-func WithLoadOptions(opts ...Option) InitOption {
-	return func(options *initOptions) {
-		options.load = append(options.load, opts...)
+// WithOverwrite permits [Init] to replace an existing configuration file.
+// Without it, an existing file returns [ErrFileExists].
+func WithOverwrite() Option {
+	return func(opts *loadOptions) {
+		opts.overwrite = true
 	}
 }
 
 // Init writes T's defaults as a configuration template at targetPath. The file
-// extension selects a built-in format. Secret fields are omitted.
-// [WithSchemaURL] adds a #:schema header in TOML, a yaml-language-server
-// header in YAML, or a $schema property in JSON.
+// extension selects a built-in format (or an alias registered with
+// [WithFormatAlias]). Secret fields are omitted. [WithSchemaURL] adds a
+// #:schema header in TOML, a yaml-language-server header in YAML, or a $schema
+// property in JSON.
 //
 // Existing files remain untouched and return [ErrFileExists] unless
-// [WithOverwrite] is set. Unsupported extensions return
+// [WithOverwrite] is passed. Unsupported extensions return
 // [ErrUnsupportedFormat]. A symlink is followed and the file it points to is
-// written. A replaced file keeps its permission bits; a new file uses 0o644.
-// [WithLoadOptions] lets the extension name a format alias.
-// The write is staged beside the target and renamed atomically under the same
-// writer lock as [SetAll]; a failure does not leave a partial template.
-// Per-load codecs registered with [WithCodec] do not take part in writing.
-func Init[T any](targetPath string, opts ...InitOption) (err error) {
+// written. A replaced file keeps its permission bits; a new file uses 0o644
+// unless [WithFileMode] changes it. The write is staged beside the target and
+// renamed atomically under the same writer lock as [SetAll]; a failure does not
+// leave a partial template. Per-load codecs registered with [WithCodec] do not
+// take part in writing.
+func Init[T any](targetPath string, opts ...Option) (err error) {
 	if err := layout.Validate(reflect.TypeFor[T]()); err != nil {
 		return fmt.Errorf("write template file: %w", err)
 	}
 
-	options := &initOptions{
-		schemaURL: "",
-		overwrite: false,
-		load:      nil,
-	}
+	options := defaultLoadOptions()
 	for _, opt := range opts {
 		opt(options)
-	}
-
-	load := defaultLoadOptions()
-	for _, opt := range options.load {
-		opt(load)
 	}
 
 	resolvedPath, err := atomicfile.Resolve(targetPath)
@@ -104,12 +78,9 @@ func Init[T any](targetPath string, opts ...InitOption) (err error) {
 		return fmt.Errorf("apply defaults for template: %w", err)
 	}
 
-	ext := load.fileFormat(resolvedPath)
-	if ext == "" {
-		ext = load.fileFormat(targetPath)
-	}
+	ext := editFormat(options, resolvedPath, targetPath)
 
-	template, err := codec.OmitSecrets(target, formatName(ext))
+	template, err := keyed.OmitSecrets(target, formatName(ext))
 	if err != nil {
 		return fmt.Errorf("prepare configuration template: %w", err)
 	}
@@ -126,7 +97,7 @@ func Init[T any](targetPath string, opts ...InitOption) (err error) {
 
 	defer func() { err = errors.Join(err, unlock()) }()
 
-	return writeInitFile(resolvedPath, targetPath, data, options.overwrite)
+	return writeInitFile(resolvedPath, targetPath, data, options.overwrite, options.fileMode)
 }
 
 func checkFree(resolvedPath string, targetPath string) error {
@@ -144,9 +115,15 @@ func checkFree(resolvedPath string, targetPath string) error {
 	}
 }
 
-func writeInitFile(resolvedPath string, targetPath string, data []byte, overwrite bool) error {
+func writeInitFile(
+	resolvedPath string,
+	targetPath string,
+	data []byte,
+	overwrite bool,
+	createMode os.FileMode,
+) error {
 	if overwrite {
-		mode, err := existingMode(resolvedPath, 0o644)
+		mode, err := existingMode(resolvedPath, createMode)
 		if err != nil {
 			return fmt.Errorf("write template file %s: %w", targetPath, err)
 		}
@@ -158,7 +135,7 @@ func writeInitFile(resolvedPath string, targetPath string, data []byte, overwrit
 		return nil
 	}
 
-	if err := atomicfile.Create(resolvedPath, data, 0o644); err != nil {
+	if err := atomicfile.Create(resolvedPath, data, createMode); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return fmt.Errorf("%w: %s", ErrFileExists, targetPath)
 		}

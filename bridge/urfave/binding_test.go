@@ -403,7 +403,7 @@ func TestUrfaveCanceledContextSkipsLoadAndAction(t *testing.T) {
 		&cfg,
 		strata.WithPath(path),
 		strata.WithFormats("toml"),
-		strata.WithContribution(func(any, *strata.Metadata) error {
+		strata.WithContribution(func(*bridgetest.Config, *strata.Recorder) error {
 			contributionRan = true
 			return nil
 		}),
@@ -547,5 +547,115 @@ func TestUrfaveFlagsDecodeDurationSlicesAndTextUnmarshaler(t *testing.T) {
 	if cfg.Level != "debug" ||
 		!slices.Equal(cfg.Levels, []urfaveValidatedLevel{"info", "debug"}) {
 		t.Errorf("Level=%q Levels=%v, want debug [info debug]", cfg.Level, cfg.Levels)
+	}
+}
+
+func TestUrfaveFlagRegistersAllAliases(t *testing.T) {
+	t.Parallel()
+
+	var cfg bridgetest.Config
+
+	b := strataurfave.Bind(&cfg, strata.WithoutFileDiscovery())
+	root := &cli.Command{
+		Name:      bridgetest.AppName,
+		Before:    b.Before,
+		Writer:    io.Discard,
+		ErrWriter: io.Discard,
+		Flags: []cli.Flag{
+			b.Flag("port", "port", "p", "listen-port"),
+		},
+		Action: noop,
+	}
+
+	if err := root.Run(
+		t.Context(),
+		[]string{bridgetest.AppName, "--listen-port", "9443"},
+	); err != nil {
+		t.Fatalf("Run with second alias: %v", err)
+	}
+
+	if cfg.Port != 9443 {
+		t.Fatalf("Port = %d, want 9443", cfg.Port)
+	}
+
+	origin, ok := b.Metadata().Where("port")
+	if !ok || origin.Source != strata.SourceFlag || origin.Path != "--port" {
+		t.Fatalf("origin = %+v, %t; want flag --port", origin, ok)
+	}
+}
+
+func TestUrfaveSkipLoadSkipsCommandAndDescendants(t *testing.T) {
+	t.Parallel()
+
+	badPath := filepath.Join(t.TempDir(), "broken.toml")
+	if err := os.WriteFile(badPath, []byte("port = [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg bridgetest.Config
+
+	childRan := false
+	child := &cli.Command{
+		Name: "child",
+		Action: func(context.Context, *cli.Command) error {
+			childRan = true
+			return nil
+		},
+	}
+	parent := &cli.Command{
+		Name:     "tools",
+		Commands: []*cli.Command{child},
+	}
+	strataurfave.SkipLoad(parent)
+
+	b := strataurfave.Bind(&cfg, strata.WithPath(badPath), strata.WithFormats("toml"))
+	root := &cli.Command{
+		Name:      bridgetest.AppName,
+		Before:    b.Before,
+		Writer:    io.Discard,
+		ErrWriter: io.Discard,
+		Commands:  []*cli.Command{parent},
+	}
+
+	if err := root.Run(t.Context(), []string{bridgetest.AppName, "tools", "child"}); err != nil {
+		t.Fatalf("skipped descendant failed: %v", err)
+	}
+
+	if !childRan {
+		t.Fatal("skipped descendant action did not run")
+	}
+
+	// Marking only a leaf skips that leaf while sibling subcommands still load.
+	leafRan := false
+	skippedLeaf := &cli.Command{
+		Name: "leaf",
+		Action: func(context.Context, *cli.Command) error {
+			leafRan = true
+			return nil
+		},
+	}
+	loadingSibling := &cli.Command{
+		Name:   "check",
+		Action: noop,
+	}
+
+	strataurfave.SkipLoad(skippedLeaf)
+
+	group := &cli.Command{
+		Name:     "group",
+		Commands: []*cli.Command{skippedLeaf, loadingSibling},
+	}
+	root.Commands = append(root.Commands, group)
+
+	if err := root.Run(t.Context(), []string{bridgetest.AppName, "group", "leaf"}); err != nil {
+		t.Fatalf("skipped leaf failed: %v", err)
+	}
+
+	if !leafRan {
+		t.Fatal("skipped leaf action did not run")
+	}
+
+	if err := root.Run(t.Context(), []string{bridgetest.AppName, "group", "check"}); err == nil {
+		t.Fatal("non-skipped sibling succeeded on broken config, want error")
 	}
 }

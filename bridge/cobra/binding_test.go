@@ -474,7 +474,7 @@ func TestCobraCanceledContextSkipsLoadAndAction(t *testing.T) {
 		&cfg,
 		strata.WithPath(path),
 		strata.WithFormats("toml"),
-		strata.WithContribution(func(any, *strata.Metadata) error {
+		strata.WithContribution(func(*bridgetest.Config, *strata.Recorder) error {
 			contributionRan = true
 			return nil
 		}),

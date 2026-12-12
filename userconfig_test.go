@@ -72,9 +72,19 @@ func TestEditPathUsesLoadingOptions(t *testing.T) {
 
 	if _, err := strata.EditPath(
 		strata.WithPath("-"),
-	); err == nil || !strings.Contains(err.Error(), "standard input cannot be edited") ||
+	); !errors.Is(err, strata.ErrNoEditPath) ||
+		!strings.Contains(err.Error(), "standard input cannot be edited") ||
 		errors.Is(err, strata.ErrNoFormats) {
-		t.Fatalf("stdin edit path error = %v", err)
+		t.Fatalf("stdin edit path error = %v, want ErrNoEditPath", err)
+	}
+
+	if _, err := strata.EditPath(
+		strata.WithFormats("toml"),
+	); !errors.Is(
+		err,
+		strata.ErrNoEditPath,
+	) {
+		t.Fatalf("edit path without app name error = %v, want ErrNoEditPath", err)
 	}
 }
 

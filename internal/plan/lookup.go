@@ -14,7 +14,7 @@ import (
 var (
 	ErrNotStruct            = errors.New("cfg must be a non-nil pointer to a struct")
 	ErrUnsupportedFieldType = errors.New("field has no flag mapping")
-	errUnknownKey           = errors.New("unknown configuration key")
+	ErrUnknownKey           = errors.New("unknown key")
 )
 
 type Leaf struct {
@@ -79,14 +79,14 @@ func FieldType(root reflect.Type, key jsontext.Pointer) (reflect.Type, error) {
 	for token := range key.Tokens() {
 		next, ok := childType(deref(current), token)
 		if !ok {
-			return nil, fmt.Errorf(`%w "%s"`, errUnknownKey, keypath.Format(key))
+			return nil, fmt.Errorf(`%w "%s"`, ErrUnknownKey, keypath.Format(key))
 		}
 
 		current = next
 	}
 
 	if layout.IsNestedStructType(current) {
-		return nil, fmt.Errorf(`%w "%s"`, errUnknownKey, keypath.Format(key))
+		return nil, fmt.Errorf(`%w "%s"`, ErrUnknownKey, keypath.Format(key))
 	}
 
 	return deref(current), nil
@@ -131,7 +131,7 @@ func lookupStructField(
 		if !layout.IsNestedStructType(current) {
 			return "", nil, reflect.StructField{}, false, fmt.Errorf(
 				`%w "%s"`,
-				errUnknownKey,
+				ErrUnknownKey,
 				keypath.Format(key),
 			)
 		}
@@ -140,7 +140,7 @@ func lookupStructField(
 		if !ok {
 			return "", nil, reflect.StructField{}, false, fmt.Errorf(
 				`%w "%s"`,
-				errUnknownKey,
+				ErrUnknownKey,
 				keypath.Format(key),
 			)
 		}
@@ -154,7 +154,7 @@ func lookupStructField(
 	if layout.IsNestedStructType(current) {
 		return "", nil, reflect.StructField{}, false, fmt.Errorf(
 			`%w "%s"`,
-			errUnknownKey,
+			ErrUnknownKey,
 			keypath.Format(key),
 		)
 	}

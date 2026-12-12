@@ -119,15 +119,16 @@ func newLoadMetadata(target any, options *loadOptions, returnMeta bool) *Metadat
 		return nil
 	}
 
-	meta := NewMetadata()
+	meta := newMetadata()
 	meta.secretKeys = options.keys
 
 	return meta
 }
 
-func applyContributions(target any, contributions []Contribution, meta *Metadata) error {
+func applyContributions(target any, contributions []contributionFunc, meta *Metadata) error {
+	rec := &Recorder{meta: meta}
 	for _, contrib := range contributions {
-		if err := contrib(target, meta); err != nil {
+		if err := contrib(target, rec); err != nil {
 			return err
 		}
 	}
@@ -291,7 +292,7 @@ func applyLayer(target any, layer cascade.Layer, opts *loadOptions, meta *Metada
 		return nil
 	}
 
-	meta.RecordActiveFile(layer.Path)
+	meta.recordActiveFile(layer.Path)
 
 	if aliasTarget, ok := opts.formatAliases[syntaxExt]; ok {
 		syntaxExt = aliasTarget

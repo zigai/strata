@@ -14,6 +14,7 @@ import (
 type pendingFlag struct {
 	target  plan.Leaf
 	storage reflect.Value
+	aliases []string
 }
 
 type textValue struct {
@@ -67,7 +68,7 @@ func bindTextFlag(p *pendingFlag) (cli.Flag, error) {
 
 	return &cli.GenericFlag{
 		Name:        p.target.FlagName,
-		Aliases:     flagAliases(&p.target),
+		Aliases:     p.aliases,
 		Usage:       p.target.Usage,
 		Value:       value,
 		Destination: destination,
@@ -83,7 +84,7 @@ func bindStringFlag(p *pendingFlag) (cli.Flag, error) {
 
 	return &cli.StringFlag{
 		Name:        p.target.FlagName,
-		Aliases:     flagAliases(&p.target),
+		Aliases:     p.aliases,
 		Usage:       p.target.Usage,
 		Value:       *storage,
 		Destination: storage,
@@ -99,7 +100,7 @@ func bindBoolFlag(p *pendingFlag) (cli.Flag, error) {
 
 	return &cli.BoolFlag{
 		Name:        p.target.FlagName,
-		Aliases:     flagAliases(&p.target),
+		Aliases:     p.aliases,
 		Usage:       p.target.Usage,
 		Value:       *storage,
 		Destination: storage,
@@ -109,7 +110,7 @@ func bindBoolFlag(p *pendingFlag) (cli.Flag, error) {
 
 func bindNumericFlag(p *pendingFlag) (cli.Flag, error) {
 	usage := p.target.Usage
-	aliases := flagAliases(&p.target)
+	aliases := p.aliases
 	hidden := p.target.IsSecret
 
 	switch storage := p.storage.Interface().(type) {
@@ -202,7 +203,7 @@ func (v *durationFlagValue) Get() any { return *v.duration }
 
 func bindSliceFlag(p *pendingFlag) (cli.Flag, error) {
 	usage := p.target.Usage
-	aliases := flagAliases(&p.target)
+	aliases := p.aliases
 	hidden := p.target.IsSecret
 
 	switch storage := p.storage.Interface().(type) {
@@ -236,12 +237,4 @@ func bindSliceFlag(p *pendingFlag) (cli.Flag, error) {
 	default:
 		return nil, fmt.Errorf("%w: %s", plan.ErrUnsupportedFieldType, p.target.FieldName)
 	}
-}
-
-func flagAliases(target *plan.Leaf) []string {
-	if target.Shorthand == "" {
-		return nil
-	}
-
-	return []string{target.Shorthand}
 }

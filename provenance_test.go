@@ -41,9 +41,9 @@ func (c *customKeyFileConfig) SetDefaults() {
 func TestProvenanceMetadata(t *testing.T) {
 	t.Parallel()
 
-	meta := strata.NewMetadata()
+	rec := strata.NewRecorder()
 
-	meta.Record(strata.Origin{
+	rec.Record(strata.Origin{
 		Key:      "database.port",
 		Source:   strata.SourceDefault,
 		Path:     "",
@@ -51,7 +51,7 @@ func TestProvenanceMetadata(t *testing.T) {
 		RawValue: "5432",
 	})
 
-	meta.Record(strata.Origin{
+	rec.Record(strata.Origin{
 		Key:      "database.port",
 		Source:   strata.SourceUser,
 		Path:     "/home/user/.config/myapp/config.toml",
@@ -59,13 +59,15 @@ func TestProvenanceMetadata(t *testing.T) {
 		RawValue: "5433",
 	})
 
-	meta.Record(strata.Origin{
+	rec.Record(strata.Origin{
 		Key:      "database.port",
 		Source:   strata.SourceEnv,
 		Path:     "MYAPP_DATABASE__PORT",
 		Line:     0,
 		RawValue: "9999",
 	})
+
+	meta := rec.Metadata()
 
 	latest, ok := meta.Where("database.port")
 	if !ok {
@@ -76,7 +78,7 @@ func TestProvenanceMetadata(t *testing.T) {
 		t.Errorf("latest origin = %+v, want SourceEnv 9999", latest)
 	}
 
-	meta.RecordActiveFile("/home/user/.config/myapp/config.toml")
+	rec.RecordActiveFile("/home/user/.config/myapp/config.toml")
 
 	if len(meta.ActiveFiles()) != 1 {
 		t.Errorf("ActiveFiles len = %d, want 1", len(meta.ActiveFiles()))
@@ -106,10 +108,11 @@ func TestWhereFoldsDeclaredUnicodeKeys(t *testing.T) {
 func TestWhereMatchesUndeclaredKeysExactly(t *testing.T) {
 	t.Parallel()
 
-	meta := strata.NewMetadata()
-	meta.Record(
+	rec := strata.NewRecorder()
+	rec.Record(
 		strata.Origin{Key: "ÉTAGÈRE", Source: strata.SourceEnv, Path: "ETAGERE", RawValue: "val"},
 	)
+	meta := rec.Metadata()
 
 	if _, ok := meta.Where("ÉTAGÈRE"); !ok {
 		t.Error("Where missed the exactly recorded key")
@@ -142,7 +145,7 @@ func TestChainedJSONAliasPreservesSchemaAndProvenance(t *testing.T) {
 	}
 
 	origin, found := meta.Where("alpha")
-	if cfg.Alpha != 17 || !found || origin.Source != strata.SourceStdin || origin.Line != 0 ||
+	if cfg.Alpha != 17 || !found || origin.Source != strata.SourceStdin || origin.Line != 1 ||
 		origin.RawValue != "17" {
 		t.Fatalf("config = %+v, origin = %+v, found = %t", cfg, origin, found)
 	}
@@ -318,9 +321,9 @@ func TestYAMLAliasAndSequenceProvenance(t *testing.T) {
 func TestConfigErrorDiagnostics(t *testing.T) {
 	t.Parallel()
 
-	meta := strata.NewMetadata()
+	rec := strata.NewRecorder()
 
-	meta.Record(strata.Origin{
+	rec.Record(strata.Origin{
 		Key:      "tracker.interval",
 		Source:   strata.SourceEnv,
 		Path:     "AHT_TRACKER_INTERVAL",
@@ -329,7 +332,7 @@ func TestConfigErrorDiagnostics(t *testing.T) {
 	})
 
 	rootErr := errors.New("invalid duration")
-	cfgErr := meta.NewConfigError("tracker.interval", rootErr)
+	cfgErr := rec.Metadata().NewConfigError("tracker.interval", rootErr)
 
 	if !errors.Is(cfgErr, rootErr) {
 		t.Errorf("errors.Is(cfgErr, rootErr) = false, want true")
@@ -349,35 +352,34 @@ func TestConfigErrorDiagnostics(t *testing.T) {
 	}
 }
 
-// Regression: recording into zero-value Metadata once panicked on a nil map.
-func TestMetadataZeroValueRecordsAndReports(t *testing.T) {
+func TestMetadataZeroValueAndNilRecorderAreSafe(t *testing.T) {
 	t.Parallel()
 
-	var meta strata.Metadata
-
-	meta.Record(strata.Origin{Key: portKey, Source: strata.SourceEnv, RawValue: "9090"})
-
-	origin, ok := meta.Where(portKey)
-	if !ok {
-		t.Fatal("Where(port) missed after recording on a zero-value Metadata")
+	var zero strata.Metadata
+	if _, ok := zero.Where(portKey); ok {
+		t.Fatal("zero Metadata.Where(port) = true, want false")
 	}
 
-	if origin.Source != strata.SourceEnv || origin.RawValue != "9090" {
-		t.Fatalf("origin = %+v, want the recorded env origin", origin)
+	if got := zero.ActiveFiles(); len(got) != 0 {
+		t.Fatalf("zero Metadata.ActiveFiles() = %v, want empty", got)
 	}
 
-	meta.RecordActiveFile("/etc/app/config.toml")
+	var nilRec *strata.Recorder
+	nilRec.Record(strata.Origin{Key: portKey, Source: strata.SourceEnv, RawValue: "9090"})
+	nilRec.RecordSecret(portKey)
+	nilRec.RecordActiveFile("/etc/app/config.toml")
 
-	if files := meta.ActiveFiles(); len(files) != 1 || files[0] != "/etc/app/config.toml" {
-		t.Fatalf("ActiveFiles() = %v, want the one recorded path", files)
+	if nilRec.Metadata() != nil {
+		t.Fatalf("nil Recorder.Metadata() = %v, want nil", nilRec.Metadata())
 	}
 }
 
 func TestMetadataActiveFilesIsACopy(t *testing.T) {
 	t.Parallel()
 
-	meta := strata.NewMetadata()
-	meta.RecordActiveFile("/original.toml")
+	rec := strata.NewRecorder()
+	rec.RecordActiveFile("/original.toml")
+	meta := rec.Metadata()
 
 	files := meta.ActiveFiles()
 	files[0] = "/mutated.toml"
@@ -452,8 +454,8 @@ func TestProvenanceFollowsStdinFormat(t *testing.T) {
 			t.Fatal("Where(alpha) not found")
 		}
 
-		if origin.Line != 0 {
-			t.Errorf("origin.Line = %d, want 0: the JSON reader reports no line", origin.Line)
+		if origin.Line != 1 {
+			t.Errorf("origin.Line = %d, want 1: the JSON reader reports the line", origin.Line)
 		}
 	})
 
@@ -599,7 +601,7 @@ func TestWhereReportsTheExactOriginPerSource(t *testing.T) {
 			"toml file",
 			[]strata.Option{strata.WithPath(tomlPath), strata.WithFormats("toml")},
 			nil, portKey,
-			strata.Origin{Key: portKey, Source: strata.SourceFile, Path: tomlPath, RawValue: "9000"},
+			strata.Origin{Key: portKey, Source: strata.SourceFile, Path: tomlPath, Line: 2, RawValue: "9000"},
 		},
 		{
 			"yaml map entry",
@@ -950,5 +952,151 @@ func TestReplacedInterfaceDropsChildOrigins(t *testing.T) {
 		if origin, ok := meta.Where(key); ok {
 			t.Errorf("Where(%s) = %+v after parent value was replaced, want none", key, origin)
 		}
+	}
+}
+
+func TestResolvePathUsesOriginDirectory(t *testing.T) {
+	type config struct {
+		Cert string `strata:"cert"`
+		Key  string `strata:"key"`
+		Abs  string `strata:"abs"`
+	}
+
+	dir := t.TempDir()
+	absPath := filepath.Join(t.TempDir(), "absolute.pem")
+	filePath := filepath.Join(dir, "config.toml")
+
+	body := "cert = \"certs/ca.pem\"\nkey = \"certs/key.pem\"\nabs = \"" +
+		filepath.ToSlash(absPath) + "\"\n"
+	if err := os.WriteFile(filePath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("RESOLVE_KEY", "env/key.pem")
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithPath(filePath),
+		strata.WithFormats("toml"),
+		strata.WithEnvPrefix("RESOLVE_"),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithMetadata: %v", err)
+	}
+
+	if got, want := meta.ResolvePath(
+		"cert",
+		cfg.Cert,
+	), filepath.Join(
+		dir,
+		"certs",
+		"ca.pem",
+	); got != want {
+		t.Errorf("ResolvePath(cert) = %q, want %q", got, want)
+	}
+
+	if got := meta.ResolvePath("key", cfg.Key); got != "env/key.pem" {
+		t.Errorf("ResolvePath(key from env) = %q, want unchanged %q", got, "env/key.pem")
+	}
+
+	if got := meta.ResolvePath("abs", cfg.Abs); got != cfg.Abs {
+		t.Errorf("ResolvePath(abs) = %q, want unchanged %q", got, cfg.Abs)
+	}
+
+	if got := meta.ResolvePath("cert", ""); got != "" {
+		t.Errorf("ResolvePath(empty) = %q, want empty", got)
+	}
+
+	var nilMeta *strata.Metadata
+	if got := nilMeta.ResolvePath("cert", "rel.pem"); got != "rel.pem" {
+		t.Errorf("nilMeta.ResolvePath = %q, want rel.pem", got)
+	}
+}
+
+func TestMetadataHistoryTracksAndRedactsOverrides(t *testing.T) {
+	type config struct {
+		Port  int           `strata:"port"`
+		Token strata.Secret `strata:"token"`
+	}
+
+	userDir := t.TempDir()
+
+	appDir := filepath.Join(userDir, "histapp")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	userPath := filepath.Join(appDir, "config.toml")
+	if err := os.WriteFile(
+		userPath,
+		[]byte("port = 8100\ntoken = \"user-secret\"\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	overridePath := writeFile(t, "override.toml", "port = 8200\n")
+
+	t.Setenv("XDG_CONFIG_HOME", userDir)
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
+	t.Setenv("HIST_PORT", "8300")
+	t.Setenv("HIST_TOKEN", "env-secret")
+
+	_, meta, err := strata.LoadWithMetadata[config](
+		strata.WithAppName("histapp"),
+		strata.WithPath(overridePath),
+		strata.WithFormats("toml"),
+		strata.WithEnvPrefix("HIST_"),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithMetadata: %v", err)
+	}
+
+	portHistory := meta.History("port")
+	if len(portHistory) != 4 {
+		t.Fatalf("History(port) len = %d, want 4: %+v", len(portHistory), portHistory)
+	}
+
+	wantSources := []strata.SourceKind{
+		strata.SourceDefault,
+		strata.SourceUser,
+		strata.SourceFile,
+		strata.SourceEnv,
+	}
+	wantValues := []string{"0", "8100", "8200", "8300"}
+
+	for i := range wantSources {
+		if portHistory[i].Source != wantSources[i] || portHistory[i].RawValue != wantValues[i] {
+			t.Errorf("History(port)[%d] = %+v, want source=%s value=%s",
+				i, portHistory[i], wantSources[i], wantValues[i])
+		}
+	}
+
+	// Mutating the returned slice must not mutate Metadata's internal state.
+	portHistory[0].RawValue = "mutated"
+	if got := meta.History("port")[0].RawValue; got != "0" {
+		t.Errorf("History returned aliased slice: got %q, want 0", got)
+	}
+
+	// Secrets must be redacted in every historical entry, including retroactively via RecordSecret.
+	for _, entry := range meta.History("token") {
+		if !entry.IsSecret || entry.RawValue != "[REDACTED]" {
+			t.Errorf("History(token) leaked entry: %+v", entry)
+		}
+	}
+
+	manual := strata.NewRecorder()
+	manual.Record(strata.Origin{Key: "api_key", Source: strata.SourceUser, RawValue: "old-secret"})
+	manual.Record(strata.Origin{Key: "api_key", Source: strata.SourceEnv, RawValue: "new-secret"})
+	manual.RecordSecret("api_key")
+
+	for _, entry := range manual.Metadata().History("api_key") {
+		if !entry.IsSecret || entry.RawValue != "[REDACTED]" {
+			t.Errorf("RecordSecret did not redact history entry: %+v", entry)
+		}
+	}
+
+	var nilMeta *strata.Metadata
+	if got := nilMeta.History("port"); got != nil {
+		t.Errorf("nilMeta.History = %+v, want nil", got)
 	}
 }

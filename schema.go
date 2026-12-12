@@ -57,6 +57,10 @@ func WithSchemaTitle(title string) SchemaOption {
 	}
 }
 
+// WithSchemaComments registers a directory containing Go source files for
+// packagePath so [Schema] can extract field doc comments as JSON Schema
+// descriptions when the package is outside the caller's module or running from
+// a deployed binary.
 func WithSchemaComments(packagePath string, directory string) SchemaOption {
 	return func(opts *schemaOptions) {
 		opts.comments = append(

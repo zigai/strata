@@ -23,10 +23,14 @@ const (
 	configSetArgCount = 2
 
 	shellCompletionFlag = "--generate-shell-completion"
+
+	skipLoadMetadataKey     = "github.com/zigai/strata/skip-load"
+	skipSelfLoadMetadataKey = "github.com/zigai/strata/skip-self-load"
 )
 
 var (
 	errSetArgs        = errors.New("set requires a key and value")
+	errUnsetArgs      = errors.New("unset requires a key")
 	errUnexpectedArgs = errors.New("command accepts no arguments")
 )
 
@@ -47,7 +51,6 @@ type Binding[T any] struct {
 	defaults   reflect.Value
 	configPath string
 	appName    string
-	skipped    map[*cli.Command]bool
 }
 
 func (e *missingConfigError) Error() string {
@@ -79,14 +82,49 @@ func Bind[T any](cfg *T, opts ...strata.Option) *Binding[T] {
 		defaults:   reflect.ValueOf(defaults),
 		configPath: "",
 		appName:    "",
-		skipped:    make(map[*cli.Command]bool),
 	}
+}
+
+// SkipLoad marks commands whose execution must bypass configuration loading.
+// A marked parent also skips loading for its descendants.
+func SkipLoad(cmds ...*cli.Command) {
+	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
+
+		if cmd.Metadata == nil {
+			cmd.Metadata = make(map[string]any)
+		}
+
+		cmd.Metadata[skipLoadMetadataKey] = true
+	}
+}
+
+func hasSkipLoad(cmd *cli.Command) bool {
+	if cmd == nil || cmd.Metadata == nil {
+		return false
+	}
+
+	skip, _ := cmd.Metadata[skipLoadMetadataKey].(bool)
+
+	return skip
+}
+
+func hasSkipSelfLoad(cmd *cli.Command) bool {
+	if cmd == nil || cmd.Metadata == nil {
+		return false
+	}
+
+	skip, _ := cmd.Metadata[skipSelfLoadMetadataKey].(bool)
+
+	return skip
 }
 
 // Flag returns a typed cli.Flag for key, a dotted key such as "db.port",
 // with its SetDefaults value. The flag name joins the key's tokens with
-// hyphens, as in --db-port. Invalid, unsupported, or secret keys panic. The
-// first alias is its shorthand name.
+// hyphens, as in --db-port. Invalid, unsupported, or secret keys panic. All
+// non-empty aliases are registered as flag aliases.
 func (b *Binding[T]) Flag(key string, usage string, aliases ...string) cli.Flag {
 	target, err := plan.LeafFor(reflect.TypeFor[T](), key)
 	if err != nil {
@@ -97,8 +135,12 @@ func (b *Binding[T]) Flag(key string, usage string, aliases ...string) cli.Flag 
 		panic(fmt.Sprintf(`secret key %q cannot be a flag`, key))
 	}
 
-	if len(aliases) > 0 {
-		target.Shorthand = aliases[0]
+	var flagAliases []string
+
+	for _, alias := range aliases {
+		if alias != "" {
+			flagAliases = append(flagAliases, alias)
+		}
 	}
 
 	target.Usage = usage
@@ -108,7 +150,7 @@ func (b *Binding[T]) Flag(key string, usage string, aliases ...string) cli.Flag 
 		panic(err)
 	}
 
-	flag, err := bindFlag(&pendingFlag{target: target, storage: storage})
+	flag, err := bindFlag(&pendingFlag{target: target, storage: storage, aliases: flagAliases})
 	if err != nil {
 		panic(err)
 	}
@@ -129,8 +171,9 @@ func (b *Binding[T]) ConfigFlag() cli.Flag {
 }
 
 // Before loads the selected command's configuration before its action. Assign
-// it to the root command's Before hook. Commands created by ConfigCommand for
-// set, init, and path skip loading so they can repair an invalid file.
+// it to the root command's Before hook. Commands marked with [SkipLoad] and
+// commands created by ConfigCommand for set, unset, init, and path skip
+// loading so they can run without a valid configuration file.
 func (b *Binding[T]) Before(ctx context.Context, cmd *cli.Command) (context.Context, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -138,9 +181,21 @@ func (b *Binding[T]) Before(ctx context.Context, cmd *cli.Command) (context.Cont
 		}
 	}
 
-	b.appName = cmd.Root().Name
+	root := cmd.Root()
+	b.appName = root.Name
 
-	selected := cmd.Root()
+	selected, skip := resolveCommand(root)
+	if skip || hasSkipSelfLoad(selected) || isBuiltIn(selected) || completionRequested(root) {
+		return ctx, nil
+	}
+
+	return ctx, b.Load(selected)
+}
+
+func resolveCommand(root *cli.Command) (*cli.Command, bool) {
+	selected := root
+	skip := hasSkipLoad(selected)
+
 	for {
 		next := selected.Command(selected.Args().First())
 		if next == nil && selected.DefaultCommand != "" {
@@ -152,13 +207,10 @@ func (b *Binding[T]) Before(ctx context.Context, cmd *cli.Command) (context.Cont
 		}
 
 		selected = next
+		skip = skip || hasSkipLoad(selected)
 	}
 
-	if b.skipped[selected] || isBuiltIn(selected) || completionRequested(cmd.Root()) {
-		return ctx, nil
-	}
-
-	return ctx, b.Load(selected)
+	return selected, skip
 }
 
 func isBuiltIn(cmd *cli.Command) bool {
@@ -190,7 +242,7 @@ func (b *Binding[T]) Load(cmd *cli.Command) error {
 		opts = append(opts, strata.WithPath(b.configPath))
 	}
 
-	opts = append(opts, strata.WithContribution(func(target any, meta *strata.Metadata) error {
+	opts = append(opts, strata.WithContribution(func(target *T, rec *strata.Recorder) error {
 		root, err := plan.StructTarget(target)
 		if err != nil {
 			return err
@@ -202,7 +254,7 @@ func (b *Binding[T]) Load(cmd *cli.Command) error {
 			}
 
 			t := bound.target
-			if err := syncTarget(cmd, root, &t, meta); err != nil {
+			if err := syncTarget(cmd, root, &t, rec); err != nil {
 				return err
 			}
 		}
@@ -260,9 +312,16 @@ func sameFlag(left cli.Flag, right cli.Flag) bool {
 func (b *Binding[T]) Metadata() *strata.Metadata { return b.meta }
 
 // EditPath returns the file used for edits: --config or WithPath when set,
-// otherwise the user-layer file selected by the loading options.
+// otherwise the user-layer file selected by the loading options. Before
+// [Binding.Before] has observed the root command's name, pass
+// [strata.WithAppName] or [strata.WithPath] to [Bind].
 func (b *Binding[T]) EditPath() (string, error) {
-	opts := append([]strata.Option{strata.WithAppName(b.appName)}, b.opts...)
+	var opts []strata.Option
+	if b.appName != "" {
+		opts = append(opts, strata.WithAppName(b.appName))
+	}
+
+	opts = append(opts, b.opts...)
 	if b.configPath != "" {
 		opts = append(opts, strata.WithPath(b.configPath))
 	}
@@ -278,7 +337,7 @@ func (b *Binding[T]) EditPath() (string, error) {
 // Set checks key, a dotted key such as "db.port", and value against T, then
 // edits EditPath's file. A missing file reports that config init should be run
 // first. It does not run ValidateWith.
-func (b *Binding[T]) Set(key string, value string) (string, error) {
+func (b *Binding[T]) Set(key string, value any) (string, error) {
 	path, err := b.EditPath()
 	if err != nil {
 		return "", err
@@ -297,9 +356,33 @@ func (b *Binding[T]) Set(key string, value string) (string, error) {
 	return path, nil
 }
 
+// Unset checks key, a dotted key such as "db.port", against T, then removes it
+// from EditPath's file. A missing file reports that config init should be run
+// first.
+func (b *Binding[T]) Unset(key string) (string, error) {
+	path, err := b.EditPath()
+	if err != nil {
+		return "", err
+	}
+
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return "", &missingConfigError{path: path}
+	} else if err != nil {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	if err := strata.Unset[T](path, key, b.opts...); err != nil {
+		return "", err
+	}
+
+	return path, nil
+}
+
 // Init writes a new user config file at EditPath, creating its parent directory.
-// Secrets are omitted from the template.
-func (b *Binding[T]) Init() (string, error) {
+// Secrets are omitted from the template. Additional options such as
+// [strata.WithSchemaURL], [strata.WithOverwrite], or [strata.WithFileMode] may
+// be passed and take precedence over options registered on Bind.
+func (b *Binding[T]) Init(opts ...strata.Option) (string, error) {
 	path, err := b.EditPath()
 	if err != nil {
 		return "", err
@@ -309,27 +392,29 @@ func (b *Binding[T]) Init() (string, error) {
 		return "", fmt.Errorf("create configuration directory: %w", err)
 	}
 
-	if err := strata.Init[T](path, strata.WithLoadOptions(b.opts...)); err != nil {
+	initOpts := append(slices.Clone(b.opts), opts...)
+	if err := strata.Init[T](path, initOpts...); err != nil {
 		return "", err
 	}
 
 	return path, nil
 }
 
-// ConfigCommand builds config show, set, init, and path from this binding.
+// ConfigCommand builds config show, set, unset, init, and path from this
+// binding. Set, unset, init, and path run even when an existing configuration
+// file is invalid.
 func (b *Binding[T]) ConfigCommand() *cli.Command {
 	set := b.configSetCommand()
+	unset := b.configUnsetCommand()
 	init := b.configInitCommand()
 	path := b.configPathCommand()
+	SkipLoad(set, unset, init, path)
 	config := &cli.Command{
 		Name:     "config",
 		Usage:    "Show and edit the configuration",
-		Commands: []*cli.Command{b.configShowCommand(), set, init, path},
+		Metadata: map[string]any{skipSelfLoadMetadataKey: true},
+		Commands: []*cli.Command{b.configShowCommand(), set, unset, init, path},
 	}
-	b.skipped[config] = true
-	b.skipped[set] = true
-	b.skipped[init] = true
-	b.skipped[path] = true
 
 	return config
 }
@@ -338,46 +423,105 @@ func (b *Binding[T]) configShowCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "show",
 		Usage: "Show every setting and where its value came from",
+		Flags: []cli.Flag{
+			&cli.BoolFlag{
+				Name:  "history",
+				Usage: "show overridden values from lower layers",
+			},
+		},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			if cmd.Args().Len() != 0 {
 				return fmt.Errorf("%w: %s", errUnexpectedArgs, cmd.Args().First())
 			}
 
-			for _, unknown := range b.meta.UnknownKeys() {
-				if _, err := fmt.Fprintf(
-					cmd.ErrWriter,
-					"warning: %s: %s\n",
-					unknown.Path,
-					unknown.String(),
-				); err != nil {
-					return fmt.Errorf("write warning: %w", err)
-				}
+			return b.writeConfigShow(cmd, cmd.Bool("history"))
+		},
+	}
+}
+
+func (b *Binding[T]) writeConfigShow(cmd *cli.Command, showHistory bool) error {
+	for _, unknown := range b.meta.UnknownKeys() {
+		if _, err := fmt.Fprintf(
+			cmd.ErrWriter,
+			"warning: %s: %s\n",
+			unknown.Path,
+			unknown.String(),
+		); err != nil {
+			return fmt.Errorf("write warning: %w", err)
+		}
+	}
+
+	w := tabwriter.NewWriter(cmd.Writer, 0, 0, showColumnPadding, ' ', 0)
+	if _, err := fmt.Fprintln(w, "KEY\tVALUE\tSOURCE"); err != nil {
+		return fmt.Errorf("write heading: %w", err)
+	}
+
+	for _, origin := range b.meta.Origins() {
+		value := origin.RawValue
+		if plan.IsUnsetSecret(reflect.ValueOf(*b.cfg), origin.Key) {
+			value = "(unset)"
+		}
+
+		if _, err := fmt.Fprintf(
+			w,
+			"%s\t%s\t%s\n",
+			origin.Key,
+			value,
+			origin.Location(),
+		); err != nil {
+			return fmt.Errorf("write setting: %w", err)
+		}
+
+		if !showHistory {
+			continue
+		}
+
+		history := b.meta.History(origin.Key)
+		if len(history) <= 1 {
+			continue
+		}
+
+		for _, prior := range slices.Backward(history[:len(history)-1]) {
+			if _, err := fmt.Fprintf(
+				w,
+				"  (overrode)\t%s\t%s\n",
+				prior.RawValue,
+				prior.Location(),
+			); err != nil {
+				return fmt.Errorf("write setting history: %w", err)
+			}
+		}
+	}
+
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("flush settings: %w", err)
+	}
+
+	return nil
+}
+
+func (b *Binding[T]) configUnsetCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "unset",
+		Usage:     "Remove one setting from the config file",
+		ArgsUsage: "<key>",
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			if cmd.Args().Len() != 1 {
+				return errUnsetArgs
 			}
 
-			w := tabwriter.NewWriter(cmd.Writer, 0, 0, showColumnPadding, ' ', 0)
-			if _, err := fmt.Fprintln(w, "KEY\tVALUE\tSOURCE"); err != nil {
-				return fmt.Errorf("write heading: %w", err)
+			path, err := b.Unset(cmd.Args().First())
+			if err != nil {
+				return err
 			}
 
-			for _, origin := range b.meta.Origins() {
-				value := origin.RawValue
-				if plan.IsUnsetSecret(reflect.ValueOf(*b.cfg), origin.Key) {
-					value = "(unset)"
-				}
-
-				if _, err := fmt.Fprintf(
-					w,
-					"%s\t%s\t%s\n",
-					origin.Key,
-					value,
-					origin.Location(),
-				); err != nil {
-					return fmt.Errorf("write setting: %w", err)
-				}
-			}
-
-			if err := w.Flush(); err != nil {
-				return fmt.Errorf("flush settings: %w", err)
+			if _, err := fmt.Fprintf(
+				cmd.Writer,
+				"%s: unset %s\n",
+				path,
+				cmd.Args().First(),
+			); err != nil {
+				return fmt.Errorf("write unset result: %w", err)
 			}
 
 			return nil

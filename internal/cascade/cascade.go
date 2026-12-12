@@ -22,12 +22,14 @@ const (
 	SourceStdin = "stdin"
 )
 
-var ErrPathIsDirectory = errors.New("explicit configuration path is a directory")
+var (
+	ErrPathIsDirectory = errors.New("explicit configuration path is a directory")
+	ErrPathNotRegular  = errors.New("configuration path is not a regular file")
+)
 
 var (
 	errNoConfigFormat = errors.New("no configuration format is enabled")
 	errNoHome         = errors.New("home directory is not available")
-	errPathNotRegular = errors.New("explicit configuration path is not a regular file")
 )
 
 type Layer struct {
@@ -167,7 +169,7 @@ func discoverExplicitLayer(opts DiscoverOptions) ([]Layer, error) {
 	}
 
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s", errPathNotRegular, opts.ExplicitPath)
+		return nil, fmt.Errorf("%w: %s", ErrPathNotRegular, opts.ExplicitPath)
 	}
 
 	return []Layer{

@@ -106,6 +106,24 @@ func TestSave(t *testing.T) {
 	if loaded.ServerHost != "192.168.1.100" || loaded.ServerPort != 9090 || loaded.Debug != false {
 		t.Fatalf("Loaded saved mismatch: %+v", loaded)
 	}
+
+	aliasPath := filepath.Join(tmpDir, "saved.conf")
+	if err := strata.Save(aliasPath, cfg, strata.WithFormatAlias(".conf", "toml")); err != nil {
+		t.Fatalf("Save alias error: %v", err)
+	}
+
+	aliasLoaded, err := strata.Load[demoConfig](
+		strata.WithPath(aliasPath),
+		strata.WithFormats(".conf"),
+		strata.WithFormatAlias(".conf", "toml"),
+	)
+	if err != nil {
+		t.Fatalf("Load alias error: %v", err)
+	}
+
+	if aliasLoaded != loaded {
+		t.Fatalf("Load alias = %+v, want %+v", aliasLoaded, loaded)
+	}
 }
 
 type savedNode struct {
@@ -204,7 +222,7 @@ func TestWritesFollowSymlinksAndKeepTheTargetMode(t *testing.T) {
 		{
 			name: "Init",
 			write: func(path string) error {
-				return strata.Init[narrowConfig](path, strata.WithOverwrite(true))
+				return strata.Init[narrowConfig](path, strata.WithOverwrite())
 			},
 		},
 		{name: "Set", write: func(path string) error { return strata.Set[narrowConfig](path, "small", 7) }},
@@ -259,7 +277,7 @@ func TestWritesKeepAFileWithNoPermissionBits(t *testing.T) {
 		{
 			name: "Init",
 			write: func(path string) error {
-				return strata.Init[narrowConfig](path, strata.WithOverwrite(true))
+				return strata.Init[narrowConfig](path, strata.WithOverwrite())
 			},
 		},
 	} {

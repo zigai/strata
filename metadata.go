@@ -2,6 +2,7 @@ package strata
 
 import (
 	"encoding/json/jsontext"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -15,17 +16,16 @@ const (
 	secretSubtree
 )
 
-// Metadata records which files were merged, and where each resolved key came
-// from.
+// Metadata holds read-only provenance from a load: which files were merged,
+// where each resolved key came from, and any unknown file keys.
 //
-// A Metadata is safe for concurrent use, and its zero value is ready to record
-// into. Origins are reachable only through its methods, so the mutex covers
-// every access.
-//
-// All methods tolerate a nil receiver. A caller may therefore treat a missing
-// Metadata as an empty one without a nil check.
+// A Metadata is safe for concurrent use, and all methods tolerate a nil
+// receiver so a caller may treat a missing Metadata as an empty one without a
+// nil check. Use [Recorder] (received by [WithContribution] or created with
+// [NewRecorder]) to record origins.
 type Metadata struct {
 	origins     map[jsontext.Pointer]Origin
+	history     map[jsontext.Pointer][]Origin
 	order       []jsontext.Pointer
 	children    map[jsontext.Pointer]map[jsontext.Pointer]struct{}
 	secrets     map[jsontext.Pointer]secretScope
@@ -38,11 +38,78 @@ type Metadata struct {
 
 type secretScope uint8
 
-// NewMetadata returns an empty Metadata ready to record into. The zero value is
-// equally usable.
-func NewMetadata() *Metadata {
+// Recorder records configuration provenance into a [Metadata].
+//
+// A Recorder is passed to [WithContribution] callbacks and can be constructed
+// directly with [NewRecorder] in tests. It is safe for concurrent use, and all
+// methods tolerate a nil receiver.
+type Recorder struct {
+	meta *Metadata
+}
+
+// NewRecorder returns a Recorder backed by an empty [Metadata].
+func NewRecorder() *Recorder {
+	return &Recorder{meta: newMetadata()}
+}
+
+// Metadata returns the read-only [Metadata] backing this Recorder, or nil for
+// a nil receiver.
+func (r *Recorder) Metadata() *Metadata {
+	if r == nil {
+		return nil
+	}
+
+	return r.meta
+}
+
+// Record stores the origin for a configuration key.
+//
+// An existing entry for the same key is replaced, preserving the prior origin
+// in [Metadata.History]. Tokens that name declared fields are spelled as the
+// target type declares them, as [Metadata.Where] matches them; map entries keep
+// their exact spelling. An origin marked [Origin.IsSecret] marks the key
+// secret, and its raw value is stored as "[REDACTED]". An origin whose key is
+// malformed is ignored. A nil receiver is a no-op.
+func (r *Recorder) Record(origin Origin) {
+	if r == nil || r.meta == nil {
+		return
+	}
+
+	key, err := keypath.Parse(origin.Key)
+	if err != nil {
+		return
+	}
+
+	r.meta.record(key, origin, true)
+}
+
+// RecordSecret marks a configuration key as secret, ensuring any origin
+// recorded for that key or below it has its raw value redacted. A malformed key
+// is ignored. A nil receiver is a no-op.
+func (r *Recorder) RecordSecret(dotted string) {
+	if r == nil || r.meta == nil {
+		return
+	}
+
+	r.meta.recordSecret(dotted)
+}
+
+// RecordActiveFile records a configuration file that contributed to the result.
+//
+// Paths are kept in first-seen order, and a repeated path is ignored. A nil
+// receiver is a no-op.
+func (r *Recorder) RecordActiveFile(path string) {
+	if r == nil || r.meta == nil {
+		return
+	}
+
+	r.meta.recordActiveFile(path)
+}
+
+func newMetadata() *Metadata {
 	return &Metadata{
 		origins:     make(map[jsontext.Pointer]Origin),
+		history:     nil,
 		order:       nil,
 		children:    nil,
 		secrets:     nil,
@@ -82,64 +149,55 @@ func (m *Metadata) Where(dotted string) (Origin, bool) {
 	return Origin{Key: "", Source: "", Path: "", Line: 0, RawValue: "", IsSecret: false}, false
 }
 
-// Record stores the origin for a configuration key.
-//
-// An existing entry for the same key is replaced, so a Metadata always
-// describes the layer whose value won. Tokens that name declared fields are
-// spelled as the target type declares them, as [Metadata.Where] matches them;
-// map entries keep their exact spelling. An origin marked [Origin.IsSecret]
-// marks the key secret, and its raw value is stored as "[REDACTED]". An origin
-// whose key is malformed is ignored. A nil receiver is a no-op.
-func (m *Metadata) Record(origin Origin) {
-	key, err := keypath.Parse(origin.Key)
-	if m == nil || err != nil {
-		return
-	}
-
-	m.record(key, origin, true)
-}
-
-// RecordSecret marks a configuration key as secret, ensuring any origin recorded
-// for that key or below it has its raw value redacted. A malformed key is
-// ignored.
-func (m *Metadata) RecordSecret(dotted string) {
+// History returns every origin recorded for a dotted key in ascending
+// precedence order, ending with the winning origin returned by
+// [Metadata.Where]. Keys match with the same rules as [Metadata.Where].
+// The returned slice is a copy owned by the caller, or nil when the key has
+// no recorded origin or the receiver is nil.
+func (m *Metadata) History(dotted string) []Origin {
 	key, err := keypath.Parse(dotted)
 	if m == nil || err != nil {
-		return
+		return nil
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 
-	m.initMapsLocked()
-	m.markSecret(secretSubtree, key)
+	matched := key
 
-	for recordedKey, origin := range m.origins {
-		if m.isSecretLocked(recordedKey) {
-			origin.RawValue = "[REDACTED]"
-			origin.IsSecret = true
-			m.origins[recordedKey] = origin
+	origin, ok := m.origins[key]
+	if !ok {
+		matched = m.secretKeys.canonical(key)
+
+		origin, ok = m.origins[matched]
+		if !ok {
+			return nil
 		}
 	}
+
+	prior := m.history[matched]
+	out := make([]Origin, 0, len(prior)+1)
+	out = append(out, prior...)
+	out = append(out, origin)
+
+	return out
 }
 
-// RecordActiveFile records a configuration file that contributed to the result.
-//
-// Paths are kept in first-seen order, and a repeated path is ignored. A nil
-// receiver is a no-op.
-func (m *Metadata) RecordActiveFile(path string) {
-	if m == nil {
-		return
+// ResolvePath resolves path against the directory of the configuration file
+// that supplied key, using [Metadata.Where] and [Origin.ResolvePath]. An
+// empty, absolute, or non-file-sourced path is returned unchanged. A nil
+// receiver returns path unchanged.
+func (m *Metadata) ResolvePath(key string, path string) string {
+	if m == nil || path == "" || filepath.IsAbs(path) {
+		return path
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if slices.Contains(m.activeFiles, path) {
-		return
+	origin, ok := m.Where(key)
+	if !ok {
+		return path
 	}
 
-	m.activeFiles = append(m.activeFiles, path)
+	return origin.ResolvePath(path)
 }
 
 // ActiveFiles returns the configuration files that contributed to the result, in
@@ -220,6 +278,43 @@ func (m *Metadata) NewConfigError(key string, err error) *ConfigError {
 	}
 }
 
+func (m *Metadata) recordSecret(dotted string) {
+	key, err := keypath.Parse(dotted)
+	if m == nil || err != nil {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.initMapsLocked()
+	m.markSecret(secretSubtree, key)
+
+	for recordedKey, origin := range m.origins {
+		if m.isSecretLocked(recordedKey) {
+			origin.RawValue = "[REDACTED]"
+			origin.IsSecret = true
+			m.origins[recordedKey] = origin
+			m.redactHistoryLocked(recordedKey)
+		}
+	}
+}
+
+func (m *Metadata) recordActiveFile(path string) {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if slices.Contains(m.activeFiles, path) {
+		return
+	}
+
+	m.activeFiles = append(m.activeFiles, path)
+}
+
 func (m *Metadata) record(key jsontext.Pointer, origin Origin, replace bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -242,12 +337,33 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin, replace bool) {
 		m.removeDescendantsLocked(key)
 	}
 
-	if _, exists := m.origins[key]; !exists {
+	if prev, exists := m.origins[key]; !exists {
 		m.order = append(m.order, key)
 		m.indexAncestorsLocked(key)
+	} else {
+		if origin.IsSecret {
+			prev.RawValue = "[REDACTED]"
+			prev.IsSecret = true
+
+			m.redactHistoryLocked(key)
+		}
+
+		if m.history == nil {
+			m.history = make(map[jsontext.Pointer][]Origin)
+		}
+
+		m.history[key] = append(m.history[key], prev)
 	}
 
 	m.origins[key] = origin
+}
+
+func (m *Metadata) redactHistoryLocked(key jsontext.Pointer) {
+	entries := m.history[key]
+	for i := range entries {
+		entries[i].RawValue = "[REDACTED]"
+		entries[i].IsSecret = true
+	}
 }
 
 func (m *Metadata) indexAncestorsLocked(key jsontext.Pointer) {
@@ -305,6 +421,7 @@ func (m *Metadata) deleteSubtreeLocked(parent jsontext.Pointer) bool {
 	for child := range direct {
 		if _, exists := m.origins[child]; exists {
 			delete(m.origins, child)
+			delete(m.history, child)
 
 			removed = true
 		}

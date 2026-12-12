@@ -1858,12 +1858,12 @@ func TestSetRejectsMalformedKeysWithoutWriting(t *testing.T) {
 
 		requireFileContent(t, path, initial)
 
-		meta := strata.NewMetadata()
-		meta.Record(
+		rec := strata.NewRecorder()
+		rec.Record(
 			strata.Origin{Key: key, Source: strata.SourceFile, Path: path, Line: 0, RawValue: "1"},
 		)
 
-		if origin, found := meta.Where(key); found {
+		if origin, found := rec.Metadata().Where(key); found {
 			t.Errorf("Where(%q) = %+v, want a malformed key never to match", key, origin)
 		}
 	}
@@ -2103,5 +2103,179 @@ func TestSetAcceptsTimeValueForTimeField(t *testing.T) {
 				t.Fatalf("When = %v, want %v", got.When, when)
 			}
 		})
+	}
+}
+
+func TestUnsetBytesRemovesKeysAndPrunesEmptyParents(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		format string
+		in     string
+		key    string
+		want   string
+	}{
+		{
+			name:   "toml prunes empty table and keeps comments",
+			format: "toml",
+			in:     "# header\nhost = \"a\"\n\n[db]\nport = 5433\n",
+			key:    "db.port",
+			want:   "# header\nhost = \"a\"\n",
+		},
+		{
+			name:   "toml inline table removes one entry",
+			format: "toml",
+			in:     "db = { host = \"a\", port = 5433 }\n",
+			key:    "db.port",
+			want:   "db = { host = 'a' }\n",
+		},
+		{
+			name:   "toml inline table removes whole key when last entry deleted",
+			format: "toml",
+			in:     "host = \"a\"\ndb = { port = 5433 }\n",
+			key:    "db.port",
+			want:   "host = \"a\"\n",
+		},
+		{
+			name:   "yaml keeps comments and prunes empty parent",
+			format: "yaml",
+			in:     "# header\nhost: a\ndb:\n  port: 5433\n",
+			key:    "db.port",
+			want:   "# header\nhost: a\n",
+		},
+		{
+			name:   "json prunes empty parent",
+			format: "json",
+			in:     "{\n  \"db\": {\n    \"port\": 5433\n  },\n  \"host\": \"a\"\n}\n",
+			key:    "db.port",
+			want:   "{\n  \"host\": \"a\"\n}\n",
+		},
+		{
+			name:   "missing key leaves bytes untouched",
+			format: "toml",
+			in:     "# keep exact layout\nhost = \"a\"\n",
+			key:    "db.port",
+			want:   "# keep exact layout\nhost = \"a\"\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := strata.UnsetBytes(tc.format, []byte(tc.in), tc.key)
+			if err != nil {
+				t.Fatalf("UnsetBytes: %v", err)
+			}
+
+			if string(got) != tc.want {
+				t.Errorf("UnsetBytes = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Path through non-mapping must fail with ErrPathNotMapping across all formats.
+	for format, doc := range map[string]string{
+		"toml": "db = 1\n",
+		"yaml": "db: 1\n",
+		"json": `{"db": 1}`,
+	} {
+		if _, err := strata.UnsetBytes(format, []byte(doc), "db.port"); !errors.Is(
+			err,
+			strata.ErrPathNotMapping,
+		) {
+			t.Errorf("%s UnsetBytes(non-mapping) = %v, want ErrPathNotMapping", format, err)
+		}
+	}
+}
+
+func TestUnsetRevertsToDefaultAndRejectsUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	type db struct {
+		Host string `strata:"host"`
+		Port int    `strata:"port"`
+	}
+
+	type config struct {
+		Port int `strata:"port"`
+		DB   db  `strata:"db"`
+	}
+
+	defaults := config{Port: 8080, DB: db{Host: "localhost", Port: 5432}}
+
+	for _, tc := range []struct {
+		ext  string
+		body string
+	}{
+		{".toml", "port = 9000\n\n[db]\nhost = \"remote\"\nport = 6000\n"},
+		{".yaml", "port: 9000\ndb:\n  host: remote\n  port: 6000\n"},
+		{".json", `{"port": 9000, "db": {"host": "remote", "port": 6000}}` + "\n"},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			t.Parallel()
+
+			path := writeFile(t, "config"+tc.ext, tc.body)
+
+			if err := strata.Unset[config](path, "prot"); !errors.Is(err, strata.ErrUnknownKey) {
+				t.Fatalf("Unset unknown key error = %v, want ErrUnknownKey", err)
+			}
+
+			if err := strata.UnsetAll[config](path, []string{"port", "db.port"}); err != nil {
+				t.Fatalf("UnsetAll: %v", err)
+			}
+
+			got, err := strata.Load[config](
+				strata.WithDefaults(defaults),
+				strata.WithPath(path),
+				strata.WithFormats(tc.ext),
+			)
+			if err != nil {
+				t.Fatalf("Load after UnsetAll: %v", err)
+			}
+
+			if got.Port != 8080 || got.DB.Port != 5432 || got.DB.Host != "remote" {
+				t.Fatalf("reloaded config = %+v, want port=8080 db={remote 5432}", got)
+			}
+		})
+	}
+}
+
+func TestSetAndUnsetSentinelErrors(t *testing.T) {
+	t.Parallel()
+
+	type db struct {
+		Port int `strata:"port"`
+	}
+
+	type config struct {
+		Port int `strata:"port"`
+		DB   db  `strata:"db"`
+	}
+
+	path := writeFile(t, "config.toml", "port = 8080\n")
+
+	if err := strata.Set[int](path, "port", 9000); !errors.Is(err, strata.ErrInvalidTarget) {
+		t.Fatalf("Set[int] err = %v, want ErrInvalidTarget", err)
+	}
+
+	if err := strata.Unset[int](path, "port"); !errors.Is(err, strata.ErrInvalidTarget) {
+		t.Fatalf("Unset[int] err = %v, want ErrInvalidTarget", err)
+	}
+
+	if err := strata.Set[config](path, "db", 123); !errors.Is(err, strata.ErrUnknownKey) {
+		t.Fatalf("Set non-leaf struct key err = %v, want ErrUnknownKey", err)
+	}
+
+	pruned, err := strata.UnsetBytes(
+		"toml",
+		[]byte("port = 8080\n\n[db]\npool.max = 10\npool.min = 2\n"),
+		"db.pool",
+	)
+	if err != nil {
+		t.Fatalf("UnsetBytes dotted subtree: %v", err)
+	}
+
+	if strings.Contains(string(pruned), "[db]") || strings.Contains(string(pruned), "pool") {
+		t.Fatalf("UnsetBytes did not prune emptied parent table:\n%s", pruned)
 	}
 }

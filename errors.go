@@ -9,6 +9,7 @@ import (
 	"github.com/zigai/strata/internal/edit"
 	"github.com/zigai/strata/internal/env"
 	"github.com/zigai/strata/internal/keypath"
+	"github.com/zigai/strata/internal/plan"
 	"github.com/zigai/strata/internal/stream"
 )
 
@@ -25,8 +26,9 @@ var (
 	// value whose type does not match the decoder's expected type parameter.
 	ErrCodecTargetMismatch = errors.New("codec target type mismatch")
 
-	// ErrInvalidTarget is returned when [LoadInto] is given a nil pointer, or
-	// a pointer whose element is not a struct.
+	// ErrInvalidTarget is returned when [Load], [LoadWithMetadata], [LoadInto],
+	// [Set], [SetAll], [Unset], or [UnsetAll] is given a non-struct type or a
+	// nil pointer.
 	ErrInvalidTarget = defaulter.ErrInvalidTarget
 
 	// ErrSetDefaultsPanicked is returned when a [Defaulter]'s SetDefaults panics.
@@ -40,6 +42,15 @@ var (
 	// ErrPathIsDirectory is returned when a configuration path that must name a
 	// file names a directory.
 	ErrPathIsDirectory = cascade.ErrPathIsDirectory
+
+	// ErrPathNotRegular is returned when a configuration path that must name a
+	// regular file names a device, socket, FIFO, or other non-regular file.
+	ErrPathNotRegular = cascade.ErrPathNotRegular
+
+	// ErrNoEditPath is returned by [EditPath] when no editable file is
+	// selected, such as when discovery is disabled, no app name is configured,
+	// or the explicit path is standard input ("-").
+	ErrNoEditPath = errors.New("no configuration file is selected for editing")
 
 	// ErrInvalidEnvValue is returned when a bound environment variable cannot be
 	// decoded into its field. It covers a value too wide for the field's type,
@@ -61,14 +72,14 @@ var (
 	// rewritten.
 	ErrMultipleDocuments = codec.ErrMultipleDocuments
 
-	// ErrPathNotMapping is returned when [SetBytes] must traverse a value
-	// that is not a mapping, such as a list, an array of TOML tables, or a
-	// string, to reach the requested key. A null on the path becomes a
-	// mapping.
+	// ErrPathNotMapping is returned when [SetBytes] or [UnsetBytes] must
+	// traverse a value that is not a mapping, such as a list, an array of TOML
+	// tables, or a string, to reach the requested key. In [SetBytes], a null on
+	// the path becomes a mapping.
 	ErrPathNotMapping = edit.ErrPathNotMapping
 
-	// ErrRootNotMapping is returned when [SetBytes] is given a document whose
-	// root is not a mapping, so there is no key to address.
+	// ErrRootNotMapping is returned when [SetBytes] or [UnsetBytes] is given a
+	// document whose root is not a mapping, so there is no key to address.
 	ErrRootNotMapping = edit.ErrRootNotMapping
 
 	// ErrEmptyEncodedValue is returned when the value passed to [SetBytes]
@@ -93,9 +104,15 @@ var (
 	// differs from the type being loaded.
 	ErrDefaultsTypeMismatch = errors.New("defaults type does not match the loaded type")
 
-	// ErrUnknownKey is returned under [WithStrict] when a configuration file names
-	// a key the target type does not declare. Each unknown key is reported as a
-	// [*ConfigError] wrapping this error, naming the file and, where one is close,
-	// the key that was probably meant.
-	ErrUnknownKey = errors.New("unknown key")
+	// ErrContributionTypeMismatch is returned when the type given to
+	// [WithContribution] differs from the type being loaded.
+	ErrContributionTypeMismatch = errors.New("contribution type does not match the loaded type")
+
+	// ErrUnknownKey is returned under [WithStrict] when a configuration file
+	// names a key the target type does not declare, or by [Set], [SetAll],
+	// [Unset], and [UnsetAll] when targeting an undeclared or non-leaf key.
+	// Under [WithStrict], each unknown key is reported as a [*ConfigError]
+	// wrapping this error, naming the file and, where one is close, the key
+	// that was probably meant.
+	ErrUnknownKey = plan.ErrUnknownKey
 )

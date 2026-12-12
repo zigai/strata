@@ -5,37 +5,29 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 
 	"github.com/zigai/strata/internal/atomicfile"
 )
 
-type saveOptions struct {
-	mode os.FileMode
-}
-
-// SaveOption configures [Save].
-type SaveOption func(*saveOptions)
-
-// WithFileMode sets the permission bits used when [Save] creates the file.
-// The default is 0o644. An existing file keeps its own permission bits.
-func WithFileMode(mode os.FileMode) SaveOption {
-	return func(opts *saveOptions) {
-		opts.mode = mode
+// WithFileMode sets the permission bits used when [Save] or [Init] creates a
+// new file. The default is 0o644. An existing file keeps its own permission
+// bits.
+func WithFileMode(mode os.FileMode) Option {
+	return func(opts *loadOptions) {
+		opts.fileMode = mode
 	}
 }
 
 // Save writes all of cfg to targetPath, replacing the file atomically. Existing
 // content is discarded; use [Set] to preserve it.
 //
-// The extension selects a built-in format. Unsupported extensions return
-// [ErrUnsupportedFormat]. A symlink is followed and the file it points to is
-// written. An existing file keeps its permission bits; a new file uses 0o644
-// unless [WithFileMode] changes it. Save takes the same writer lock as [SetAll].
-func Save[T any](targetPath string, cfg T, opts ...SaveOption) (err error) {
-	options := &saveOptions{
-		mode: 0o644,
-	}
+// The extension selects a built-in format (or an alias registered with
+// [WithFormatAlias]). Unsupported extensions return [ErrUnsupportedFormat]. A
+// symlink is followed and the file it points to is written. An existing file
+// keeps its permission bits; a new file uses 0o644 unless [WithFileMode]
+// changes it. Save takes the same writer lock as [SetAll].
+func Save[T any](targetPath string, cfg T, opts ...Option) (err error) {
+	options := defaultLoadOptions()
 	for _, opt := range opts {
 		opt(options)
 	}
@@ -45,10 +37,7 @@ func Save[T any](targetPath string, cfg T, opts ...SaveOption) (err error) {
 		return fmt.Errorf("save configuration: %w", err)
 	}
 
-	ext := normalizeExt(filepath.Ext(resolvedPath))
-	if ext == "" {
-		ext = normalizeExt(filepath.Ext(targetPath))
-	}
+	ext := editFormat(options, resolvedPath, targetPath)
 
 	c, ok := builtinFormats.Get(ext)
 	if !ok {
@@ -67,7 +56,7 @@ func Save[T any](targetPath string, cfg T, opts ...SaveOption) (err error) {
 
 	defer func() { err = errors.Join(err, unlock()) }()
 
-	mode, err := existingMode(resolvedPath, options.mode)
+	mode, err := existingMode(resolvedPath, options.fileMode)
 	if err != nil {
 		return fmt.Errorf("save configuration to %s: %w", targetPath, err)
 	}

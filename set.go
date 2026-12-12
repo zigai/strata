@@ -24,15 +24,13 @@ import (
 )
 
 var (
-	errInvalidConfigType = errors.New("configuration type is not a struct")
-	errInvalidEditValue  = errors.New("invalid configuration value")
-	errNotInteger        = errors.New("is not an integer")
-	errNotUnsigned       = errors.New("is not an unsigned integer")
-	errNotBoolean        = errors.New("is not a boolean")
-	errNotNumber         = errors.New("is not a number")
-	errNotDuration       = errors.New("is not a duration")
-	errOutOfRange        = errors.New("is out of range for")
-	errTargetNotRegular  = errors.New("target configuration path is not a regular file")
+	errInvalidEditValue = errors.New("invalid configuration value")
+	errNotInteger       = errors.New("is not an integer")
+	errNotUnsigned      = errors.New("is not an unsigned integer")
+	errNotBoolean       = errors.New("is not a boolean")
+	errNotNumber        = errors.New("is not a number")
+	errNotDuration      = errors.New("is not a duration")
+	errOutOfRange       = errors.New("is out of range for")
 )
 
 type unknownSetKeyError struct {
@@ -126,7 +124,7 @@ func Set[T any](targetPath string, key string, value any, opts ...Option) error 
 func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 	typ := reflect.TypeFor[T]()
 	if typ.Kind() != reflect.Struct {
-		return fmt.Errorf("%w: %s", errInvalidConfigType, typ)
+		return fmt.Errorf("%w: %s", ErrInvalidTarget, typ)
 	}
 
 	if err := layout.Validate(typ); err != nil {
@@ -297,7 +295,7 @@ func ensureRegularTarget(targetPath string) error {
 	}
 
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%w: %s", errTargetNotRegular, targetPath)
+		return fmt.Errorf("%w: %s", ErrPathNotRegular, targetPath)
 	}
 
 	return nil

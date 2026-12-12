@@ -48,7 +48,8 @@ type Instance interface {
 	Stderr() string
 	Metadata() *strata.Metadata
 	EditPath() (string, error)
-	Init() (string, error)
+	Set(key string, value any) (string, error)
+	Init(opts ...strata.Option) (string, error)
 }
 
 type Bridge func(t *testing.T, cfg *Config, app App) Instance
@@ -82,6 +83,7 @@ func Run(t *testing.T, bridge Bridge) {
 		{"EditsUseFormatAliases", editsUseFormatAliases},
 		{"HelpShowsTheDefault", helpShowsTheDefault},
 		{"FlagSetupPanicsOnBadKeys", flagSetupPanicsOnBadKeys},
+		{"HistoryAndUnset", historyAndUnset},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -369,12 +371,12 @@ func showListsKeysInOrderAndWarns(t *testing.T, bridge Bridge) {
 
 	want := [][]string{
 		{"KEY", "VALUE", "SOURCE"},
-		{"port", "8100", "file", path},
+		{"port", "8100", "file", path + ":2"},
 		{"timeout", "30s", "default"},
 		{"verbose", "false", "default"},
 		{"narrow", "0", "default"},
 		{"db.port", "5432", "default"},
-		{"token", "[REDACTED]", "file", path},
+		{"token", "[REDACTED]", "file", path + ":3"},
 	}
 	if !slices.EqualFunc(rows, want, slices.Equal) {
 		t.Fatalf("config show printed:\n%s\nwant rows %q", out, want)
@@ -465,6 +467,106 @@ func flagSetupPanicsOnBadKeys(t *testing.T, bridge Bridge) {
 
 			bridge(t, &cfg, App{Options: nil, Commands: map[string][]Flag{"serve": {{Key: key}}}})
 		})
+	}
+}
+
+func historyAndUnset(t *testing.T, bridge Bridge) {
+	path := writeConfig(t, "port = 8100\ntoken = \"file-secret\"\n[db]\nport = 6000\n")
+	t.Setenv("APP_PORT", "8200")
+	t.Setenv("APP_TOKEN", "env-secret")
+
+	var cfg Config
+
+	app := bridge(t, &cfg, App{
+		Options:  []strata.Option{strata.WithPath(path), strata.WithEnvPrefix("APP_")},
+		Commands: map[string][]Flag{"serve": nil},
+	})
+
+	out := mustRun(t, app, "config", "show", "--history")
+
+	for _, row := range []string{
+		`(?m)^port\s+8200\s+env APP_PORT`,
+		`(?m)^\s+\(overrode\)\s+8100\s+file ` + regexp.QuoteMeta(path) + `:1`,
+		`(?m)^\s+\(overrode\)\s+8080\s+default`,
+		`(?m)^token\s+\[REDACTED\]\s+env APP_TOKEN`,
+	} {
+		if !regexp.MustCompile(row).MatchString(out) {
+			t.Errorf("config show --history missing row matching %q:\n%s", row, out)
+		}
+	}
+
+	if strings.Contains(out, "file-secret") || strings.Contains(out, "env-secret") {
+		t.Errorf("config show --history leaked a secret:\n%s", out)
+	}
+
+	// config unset removes an override and skips loading a broken file.
+	broken := writeConfig(t, "port = abc\n[db]\nport = 6000\n")
+
+	var repairCfg Config
+
+	repairApp := bridge(t, &repairCfg, App{
+		Options:  nil,
+		Commands: map[string][]Flag{"serve": nil},
+	})
+
+	unsetOut := mustRun(t, repairApp, "--config", broken, "config", "unset", "port")
+	if !strings.Contains(unsetOut, broken+": unset port") {
+		t.Fatalf("config unset printed %q, want %q", unsetOut, broken+": unset port")
+	}
+
+	mustRun(t, repairApp, "--config", broken, "serve")
+
+	if repairCfg.Port != 8080 || repairCfg.DB.Port != 6000 {
+		t.Fatalf(
+			"after unset: port=%d db.port=%d, want 8080 and 6000",
+			repairCfg.Port,
+			repairCfg.DB.Port,
+		)
+	}
+
+	// config unset on a missing file reports fs.ErrNotExist.
+	missing := filepath.Join(t.TempDir(), "missing.toml")
+	if _, err := repairApp.Run("--config", missing, "config", "unset", "port"); !errors.Is(
+		err,
+		fs.ErrNotExist,
+	) {
+		t.Fatalf("config unset missing file error = %v, want fs.ErrNotExist", err)
+	}
+
+	// Binding.Set accepts typed Go values and Binding.Init forwards strata.Option.
+	typedPath := filepath.Join(t.TempDir(), "typed.toml")
+
+	var typedCfg Config
+
+	typedApp := bridge(t, &typedCfg, App{
+		Options:  []strata.Option{strata.WithPath(typedPath)},
+		Commands: map[string][]Flag{"serve": {{Key: "port"}}},
+	})
+
+	if _, err := typedApp.Init(
+		strata.WithSchemaURL("https://example.test/schema.json"),
+	); err != nil {
+		t.Fatalf("Init with schema URL: %v", err)
+	}
+
+	if _, err := typedApp.Set("port", 9123); err != nil {
+		t.Fatalf("Set typed int: %v", err)
+	}
+
+	mustRun(t, typedApp, "serve")
+
+	if typedCfg.Port != 9123 {
+		t.Fatalf("after typed Set: port = %d, want 9123", typedCfg.Port)
+	}
+
+	if _, err := typedApp.Init(strata.WithOverwrite()); err != nil {
+		t.Fatalf("Init with WithOverwrite: %v", err)
+	}
+
+	mustRun(t, typedApp, "serve")
+
+	if typedCfg.Port != 8080 {
+		t.Fatalf("after overwrite Init: port = %d, want 8080", typedCfg.Port)
 	}
 }
 

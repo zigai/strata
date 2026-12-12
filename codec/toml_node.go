@@ -21,6 +21,9 @@ var (
 	tomlLeafTypes sync.Map // reflect.Type -> reflect.Type
 
 	errTOMLTextString = errors.New("expected a string value")
+
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+	timeType            = reflect.TypeFor[time.Time]()
 )
 
 type tomlNode struct {

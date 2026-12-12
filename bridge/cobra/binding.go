@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -220,14 +221,14 @@ func (b *Binding[T]) Load(cmd *cobra.Command) error {
 		opts = append(opts, strata.WithPath(b.configPath))
 	}
 
-	opts = append(opts, strata.WithContribution(func(target any, meta *strata.Metadata) error {
+	opts = append(opts, strata.WithContribution(func(target *T, rec *strata.Recorder) error {
 		root, err := plan.StructTarget(target)
 		if err != nil {
 			return err
 		}
 
 		for _, bound := range b.flags {
-			if err := syncTarget(cmd, root, &bound, meta); err != nil {
+			if err := syncTarget(cmd, root, &bound, rec); err != nil {
 				return err
 			}
 		}
@@ -272,7 +273,7 @@ func (b *Binding[T]) EditPath() (string, error) {
 // Set checks key, a dotted key such as "db.port", and value against T, then
 // edits EditPath's file. A missing file reports that config init should be run
 // first. It does not run ValidateWith.
-func (b *Binding[T]) Set(key string, value string) (string, error) {
+func (b *Binding[T]) Set(key string, value any) (string, error) {
 	path, err := b.EditPath()
 	if err != nil {
 		return "", err
@@ -291,9 +292,33 @@ func (b *Binding[T]) Set(key string, value string) (string, error) {
 	return path, nil
 }
 
+// Unset checks key, a dotted key such as "db.port", against T, then removes it
+// from EditPath's file. A missing file reports that config init should be run
+// first.
+func (b *Binding[T]) Unset(key string) (string, error) {
+	path, err := b.EditPath()
+	if err != nil {
+		return "", err
+	}
+
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return "", &missingConfigError{path: path, init: b.root.Name()}
+	} else if err != nil {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	if err := strata.Unset[T](path, key, b.opts...); err != nil {
+		return "", err
+	}
+
+	return path, nil
+}
+
 // Init writes a new user config file at EditPath, creating its parent directory.
-// Secrets are omitted from the template.
-func (b *Binding[T]) Init() (string, error) {
+// Secrets are omitted from the template. Additional options such as
+// [strata.WithSchemaURL], [strata.WithOverwrite], or [strata.WithFileMode] may
+// be passed and take precedence over options registered on Bind.
+func (b *Binding[T]) Init(opts ...strata.Option) (string, error) {
 	path, err := b.EditPath()
 	if err != nil {
 		return "", err
@@ -303,15 +328,17 @@ func (b *Binding[T]) Init() (string, error) {
 		return "", fmt.Errorf("create configuration directory: %w", err)
 	}
 
-	if err := strata.Init[T](path, strata.WithLoadOptions(b.opts...)); err != nil {
+	initOpts := append(slices.Clone(b.opts), opts...)
+	if err := strata.Init[T](path, initOpts...); err != nil {
 		return "", err
 	}
 
 	return path, nil
 }
 
-// ConfigCommand builds config show, set, init, and path from this binding.
-// Set, init, and path run even when an existing configuration file is invalid.
+// ConfigCommand builds config show, set, unset, init, and path from this
+// binding. Set, unset, init, and path run even when an existing configuration
+// file is invalid.
 func (b *Binding[T]) ConfigCommand() *cobra.Command {
 	config := &cobra.Command{
 		Use:         "config",
@@ -323,55 +350,108 @@ func (b *Binding[T]) ConfigCommand() *cobra.Command {
 		},
 	}
 	set := b.configSetCommand()
+	unset := b.configUnsetCommand()
 	init := b.configInitCommand()
 	path := b.configPathCommand()
-	SkipLoad(set, init, path)
-	config.AddCommand(b.configShowCommand(), set, init, path)
+	SkipLoad(set, unset, init, path)
+	config.AddCommand(b.configShowCommand(), set, unset, init, path)
 
 	return config
 }
 
 func (b *Binding[T]) configShowCommand() *cobra.Command {
-	return &cobra.Command{
+	var showHistory bool
+
+	cmd := &cobra.Command{
 		Use:   "show",
 		Short: "Show every setting and where its value came from",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			for _, unknown := range b.meta.UnknownKeys() {
-				if _, err := fmt.Fprintf(
-					cmd.ErrOrStderr(),
-					"warning: %s: %s\n",
-					unknown.Path,
-					unknown.String(),
-				); err != nil {
-					return fmt.Errorf("write warning: %w", err)
-				}
+			return b.writeConfigShow(cmd, showHistory)
+		},
+	}
+	cmd.Flags().BoolVar(&showHistory, "history", false, "show overridden values from lower layers")
+
+	return cmd
+}
+
+func (b *Binding[T]) writeConfigShow(cmd *cobra.Command, showHistory bool) error {
+	for _, unknown := range b.meta.UnknownKeys() {
+		if _, err := fmt.Fprintf(
+			cmd.ErrOrStderr(),
+			"warning: %s: %s\n",
+			unknown.Path,
+			unknown.String(),
+		); err != nil {
+			return fmt.Errorf("write warning: %w", err)
+		}
+	}
+
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, showColumnPadding, ' ', 0)
+	if _, err := fmt.Fprintln(w, "KEY\tVALUE\tSOURCE"); err != nil {
+		return fmt.Errorf("write heading: %w", err)
+	}
+
+	for _, origin := range b.meta.Origins() {
+		value := origin.RawValue
+		if plan.IsUnsetSecret(reflect.ValueOf(*b.cfg), origin.Key) {
+			value = "(unset)"
+		}
+
+		if _, err := fmt.Fprintf(
+			w,
+			"%s\t%s\t%s\n",
+			origin.Key,
+			value,
+			origin.Location(),
+		); err != nil {
+			return fmt.Errorf("write setting: %w", err)
+		}
+
+		if !showHistory {
+			continue
+		}
+
+		history := b.meta.History(origin.Key)
+		if len(history) <= 1 {
+			continue
+		}
+
+		for _, prior := range slices.Backward(history[:len(history)-1]) {
+			if _, err := fmt.Fprintf(
+				w,
+				"  (overrode)\t%s\t%s\n",
+				prior.RawValue,
+				prior.Location(),
+			); err != nil {
+				return fmt.Errorf("write setting history: %w", err)
+			}
+		}
+	}
+
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("flush settings: %w", err)
+	}
+
+	return nil
+}
+
+func (b *Binding[T]) configUnsetCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "unset <key>",
+		Short: "Remove one setting from the config file",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceUsage = true
+
+			path, err := b.Unset(args[0])
+			if err != nil {
+				return err
 			}
 
-			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, showColumnPadding, ' ', 0)
-			if _, err := fmt.Fprintln(w, "KEY\tVALUE\tSOURCE"); err != nil {
-				return fmt.Errorf("write heading: %w", err)
-			}
-
-			for _, origin := range b.meta.Origins() {
-				value := origin.RawValue
-				if plan.IsUnsetSecret(reflect.ValueOf(*b.cfg), origin.Key) {
-					value = "(unset)"
-				}
-
-				if _, err := fmt.Fprintf(
-					w,
-					"%s\t%s\t%s\n",
-					origin.Key,
-					value,
-					origin.Location(),
-				); err != nil {
-					return fmt.Errorf("write setting: %w", err)
-				}
-			}
-
-			if err := w.Flush(); err != nil {
-				return fmt.Errorf("flush settings: %w", err)
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: unset %s\n", path, args[0])
+			if err != nil {
+				return fmt.Errorf("write unset result: %w", err)
 			}
 
 			return nil

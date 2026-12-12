@@ -28,8 +28,8 @@
 //
 // [Defaulter] supplies defaults; [Validator] and [MetadataValidator] validate
 // the merged result. [WithCodec], [WithDecoder], and [WithTypedDecoder] register
-// readers for one load. [Save], [Init], and [Set] write only built-in TOML,
-// YAML, and JSON formats.
+// readers for one load. [Save], [Init], [Set], and [Unset] write only built-in
+// TOML, YAML, and JSON formats.
 //
 // # Errors
 //

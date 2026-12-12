@@ -16,7 +16,7 @@ func syncTarget(
 	cmd *cobra.Command,
 	root reflect.Value,
 	bound *boundFlag,
-	meta *strata.Metadata,
+	rec *strata.Recorder,
 ) error {
 	target := &bound.target
 	flag := cmd.Flag(target.FlagName)
@@ -42,7 +42,7 @@ func syncTarget(
 		return fmt.Errorf("synchronize %s from --%s: %w", target.FieldName, target.FlagName, err)
 	}
 
-	recordOrigin(meta, target, flag.Value.String())
+	recordOrigin(rec, target, flag.Value.String())
 
 	return nil
 }
@@ -278,8 +278,8 @@ func decodeStringSlice(fs *pflag.FlagSet, target *plan.Leaf, dst reflect.Value) 
 	}
 }
 
-func recordOrigin(meta *strata.Metadata, target *plan.Leaf, raw string) {
-	if meta == nil {
+func recordOrigin(rec *strata.Recorder, target *plan.Leaf, raw string) {
+	if rec == nil {
 		return
 	}
 
@@ -287,7 +287,7 @@ func recordOrigin(meta *strata.Metadata, target *plan.Leaf, raw string) {
 		raw = "[REDACTED]"
 	}
 
-	meta.Record(strata.Origin{
+	rec.Record(strata.Origin{
 		Key:      keypath.Format(target.ConfigKey),
 		Source:   strata.SourceFlag,
 		Path:     "--" + target.FlagName,

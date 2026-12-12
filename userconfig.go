@@ -1,21 +1,19 @@
 package strata
 
 import (
-	"errors"
 	"fmt"
 	"path/filepath"
 
 	"github.com/zigai/strata/internal/cascade"
 )
 
-var errNoEditPath = errors.New("no configuration file is selected for editing")
-
 // EditPath returns the file configuration edits should target. An
 // explicit WithPath or WithOptionalPath wins; otherwise it selects the user
 // file using the same format order and home-directory rules as loading. It
-// returns an error when file loading is disabled, no app name is configured, or
-// the selected file uses a format [Set] and [Init] cannot write, such as a
-// custom codec.
+// returns [ErrNoEditPath] when file loading is disabled, no app name is
+// configured, or the path is "-", and [ErrUnsupportedFormat] when the selected
+// file uses a format [Set], [Unset], and [Init] cannot write, such as a custom
+// codec.
 func EditPath(opts ...Option) (string, error) {
 	options := defaultLoadOptions()
 	for _, opt := range opts {
@@ -23,7 +21,7 @@ func EditPath(opts ...Option) (string, error) {
 	}
 
 	if options.explicitPath == "-" {
-		return "", fmt.Errorf("%w: standard input cannot be edited", errNoEditPath)
+		return "", fmt.Errorf("%w: standard input cannot be edited", ErrNoEditPath)
 	}
 
 	if err := prepareLoadOptions(options); err != nil {
@@ -39,7 +37,7 @@ func EditPath(opts ...Option) (string, error) {
 	}
 
 	if options.withoutFileDiscovery || options.appName == "" {
-		return "", errNoEditPath
+		return "", ErrNoEditPath
 	}
 
 	path, err := cascade.UserConfigFileForExtensions(options.appName, options.codecs.Extensions())

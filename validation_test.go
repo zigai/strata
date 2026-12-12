@@ -308,12 +308,12 @@ func TestConfigErrorRendersEverySourceKind(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			meta := strata.NewMetadata()
+			rec := strata.NewRecorder()
 			if tc.origin != nil {
-				meta.Record(*tc.origin)
+				rec.Record(*tc.origin)
 			}
 
-			err := meta.NewConfigError(portKey, cause)
+			err := rec.Metadata().NewConfigError(portKey, cause)
 			if got := err.Error(); got != tc.want {
 				t.Fatalf("Error() =\n%s\nwant\n%s", got, tc.want)
 			}

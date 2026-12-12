@@ -1,4 +1,4 @@
-package codec
+package keyed
 
 import (
 	"encoding"
@@ -21,6 +21,7 @@ import (
 
 var (
 	errCyclicConfigurationValue = errors.New("cannot encode cyclic configuration value")
+	errTOMLNilValue             = errors.New("cannot encode a nil value")
 	errMultilineInlineYAMLKey   = errors.New("inline YAML map keys cannot contain newlines")
 	errSecretEmbedding          = errors.New(
 		"cannot omit secrets from an unexported custom-marshaled embedding",
@@ -37,12 +38,10 @@ var (
 
 	keyedMirrors sync.Map
 
-	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
-	yamlUnmarshalerType = reflect.TypeFor[yaml.Unmarshaler]()
-	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
-	jsonMarshalerType   = reflect.TypeFor[json.Marshaler]()
-	yamlMarshalerType   = reflect.TypeFor[yaml.Marshaler]()
-	timeType            = reflect.TypeFor[time.Time]()
+	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+	jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
+	yamlMarshalerType = reflect.TypeFor[yaml.Marshaler]()
+	timeType          = reflect.TypeFor[time.Time]()
 )
 
 // A nil typ means the source type encodes correctly as it is.
@@ -78,6 +77,12 @@ type keyedVisit struct {
 	length  int
 }
 
+type tomlTextValue struct {
+	value encoding.TextMarshaler
+}
+
+type yamlString string
+
 func (mode mirrorMode) needsValues() bool {
 	return mode.OmitSecrets || mode.Format == "yaml"
 }
@@ -108,6 +113,29 @@ func (mode mirrorMode) preservesValue(value reflect.Value) bool {
 	return !mode.needsValuesFor(value.Type()) && !isRecursive(value.Type(), nil)
 }
 
+func (v tomlTextValue) MarshalText() ([]byte, error) {
+	text, err := v.value.MarshalText()
+	if err != nil {
+		return nil, fmt.Errorf("marshal text: %w", err)
+	}
+
+	return text, nil
+}
+
+func (value yamlString) MarshalYAML() (any, error) {
+	text := string(value)
+	if !strings.Contains(text, "\n") {
+		return text, nil
+	}
+
+	return &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Tag:   "!!str",
+		Value: text,
+		Style: yaml.DoubleQuotedStyle,
+	}, nil
+}
+
 func OmitSecrets(value any, format string) (any, error) {
 	return keyedValueMode(
 		value,
@@ -120,7 +148,7 @@ func OmitSecrets(value any, format string) (any, error) {
 	)
 }
 
-func keyedValue(value any, format string) (any, error) {
+func Value(value any, format string) (any, error) {
 	return keyedValueMode(
 		value,
 		mirrorMode{
@@ -132,8 +160,8 @@ func keyedValue(value any, format string) (any, error) {
 	)
 }
 
-func keyedTOMLValue(value any) (any, error) {
-	return keyedValueMode(
+func TOMLValue(value any) (any, error) {
+	keyed, err := keyedValueMode(
 		value,
 		mirrorMode{
 			Format:             "toml",
@@ -142,6 +170,141 @@ func keyedTOMLValue(value any) (any, error) {
 			WidenMaxFloat32:    false,
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validateTOMLValue(keyed); err != nil {
+		return nil, err
+	}
+
+	return keyed, nil
+}
+
+func validateTOMLValue(value any) error {
+	if value == nil {
+		return errTOMLNilValue
+	}
+
+	return validateTOMLElement(reflect.ValueOf(value), nil)
+}
+
+func validateTOMLElement(v reflect.Value, active map[keyedVisit]bool) error {
+	if !v.IsValid() {
+		return errTOMLNilValue
+	}
+
+	if v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer {
+		return validateTOMLIndirect(v, active)
+	}
+
+	if describesItself(v.Type()) {
+		return nil
+	}
+
+	//nolint:exhaustive // scalars cannot contain nil elements
+	switch v.Kind() {
+	case reflect.Map:
+		return validateTOMLMap(v, active)
+	case reflect.Slice, reflect.Array:
+		return validateTOMLSequence(v, active)
+	case reflect.Struct:
+		return validateTOMLStruct(v, active)
+	}
+
+	return nil
+}
+
+func validateTOMLIndirect(v reflect.Value, active map[keyedVisit]bool) error {
+	if v.IsNil() {
+		return errTOMLNilValue
+	}
+
+	if v.Kind() == reflect.Pointer {
+		visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: 0}
+		if active == nil {
+			active = make(map[keyedVisit]bool)
+		} else if active[visit] {
+			return errCyclicConfigurationValue
+		}
+
+		active[visit] = true
+		defer delete(active, visit)
+	}
+
+	return validateTOMLElement(v.Elem(), active)
+}
+
+func validateTOMLMap(v reflect.Value, active map[keyedVisit]bool) error {
+	if v.IsNil() {
+		return nil
+	}
+
+	visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: 0}
+	if active == nil {
+		active = make(map[keyedVisit]bool)
+	} else if active[visit] {
+		return errCyclicConfigurationValue
+	}
+
+	active[visit] = true
+	defer delete(active, visit)
+
+	for iter := v.MapRange(); iter.Next(); {
+		if err := validateTOMLElement(iter.Value(), active); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateTOMLSequence(v reflect.Value, active map[keyedVisit]bool) error {
+	if v.Kind() == reflect.Slice {
+		if v.IsNil() {
+			return nil
+		}
+
+		visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: v.Len()}
+		if active == nil {
+			active = make(map[keyedVisit]bool)
+		} else if active[visit] {
+			return errCyclicConfigurationValue
+		}
+
+		active[visit] = true
+		defer delete(active, visit)
+	}
+
+	for i := range v.Len() {
+		if err := validateTOMLElement(v.Index(i), active); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateTOMLStruct(v reflect.Value, active map[keyedVisit]bool) error {
+	typ := v.Type()
+	for i := range typ.NumField() {
+		sf := typ.Field(i)
+		if !sf.IsExported() || sf.Tag.Get("toml") == "-" {
+			continue
+		}
+
+		field := v.Field(i)
+		if (field.Kind() == reflect.Pointer || field.Kind() == reflect.Interface) &&
+			field.IsNil() {
+			continue
+		}
+
+		if err := validateTOMLElement(field, active); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func keyedValueMode(value any, mode mirrorMode) (any, error) {
@@ -579,6 +742,14 @@ func convertRecursiveContainer(
 	return src, nil
 }
 
+func derefType(typ reflect.Type) reflect.Type {
+	for typ != nil && typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+
+	return typ
+}
+
 func convertRecursiveStruct(
 	src reflect.Value,
 	mode mirrorMode,
@@ -915,16 +1086,6 @@ func multilineYAMLKeys(src reflect.Value) bool {
 func multilineInlineYAMLMap(field reflect.StructField) bool {
 	return field.Type.Kind() == reflect.Map && field.Type.Key() == reflect.TypeFor[yamlString]() &&
 		slices.Contains(strings.Split(field.Tag.Get("yaml"), ","), "inline")
-}
-
-func decodesItself(typ reflect.Type) bool {
-	for _, iface := range []reflect.Type{textUnmarshalerType, yamlUnmarshalerType} {
-		if typ.Implements(iface) || reflect.PointerTo(typ).Implements(iface) {
-			return true
-		}
-	}
-
-	return false
 }
 
 func describesItself(typ reflect.Type) bool {

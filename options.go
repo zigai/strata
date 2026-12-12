@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,10 +14,14 @@ import (
 	"github.com/zigai/strata/internal/stream"
 )
 
+const defaultWriteFileMode os.FileMode = 0o644
+
 var builtinFormats = codec.NewRegistry()
 
+// Codec encodes and decodes one configuration format.
 type Codec = codec.Codec
 
+// Option configures loading, path resolution, and file-writing operations.
 type Option func(*loadOptions)
 
 type loadOptions struct {
@@ -32,13 +37,18 @@ type loadOptions struct {
 	formats              []string
 	formatAliases        map[string]string
 	stdinExt             string
-	contributions        []Contribution
+	contributions        []contributionFunc
 	strict               bool
 	keys                 *keyTree
+	schemaURL            string
+	overwrite            bool
+	fileMode             os.FileMode
 }
 
-type Contribution func(target any, meta *Metadata) error
+type contributionFunc func(target any, rec *Recorder) error
 
+// DecoderFunc decodes raw configuration bytes into target, matching standard
+// unmarshal functions such as [encoding/json.Unmarshal].
 type DecoderFunc func(data []byte, target any) error
 
 type decoderCodec struct {
@@ -126,12 +136,31 @@ func WithStrict() Option {
 // defaults, configuration files, and environment variables have merged, but
 // immediately before validation.
 //
-// Multiple contributions execute in registration order.
-func WithContribution(c Contribution) Option {
+// Multiple contributions execute in registration order. The type argument MUST
+// match the type passed to [Load], [LoadWithMetadata], or [LoadInto]; a
+// mismatch fails the load with [ErrContributionTypeMismatch]. fn MUST NOT be
+// nil; WithContribution panics if it is.
+func WithContribution[T any](fn func(target *T, rec *Recorder) error) Option {
+	if fn == nil {
+		panic("strata: WithContribution: nil contribution function")
+	}
+
 	return func(opts *loadOptions) {
-		if c != nil {
-			opts.contributions = append(opts.contributions, c)
-		}
+		opts.contributions = append(opts.contributions, func(target any, rec *Recorder) error {
+			ptr, ok := target.(*T)
+			if !ok {
+				var zero *T
+
+				return fmt.Errorf(
+					"%w: WithContribution[%T] used to load %T",
+					ErrContributionTypeMismatch,
+					zero,
+					target,
+				)
+			}
+
+			return fn(ptr, rec)
+		})
 	}
 }
 
@@ -191,8 +220,12 @@ func WithDefaults[T any](defaults T) Option {
 // An extension the registry already serves is replaced for this load. The
 // codec is used for reading only when its extension is listed in [WithFormats].
 //
-// c MUST NOT be nil; [codec.Registry.Register] panics if it is.
+// c MUST NOT be nil; WithCodec panics if it is.
 func WithCodec(ext string, c Codec) Option {
+	if c == nil {
+		panic("strata: WithCodec: nil Codec for extension " + ext)
+	}
+
 	return func(opts *loadOptions) {
 		if opts.codecs == nil {
 			opts.codecs = codec.NewRegistry()
@@ -396,5 +429,8 @@ func defaultLoadOptions() *loadOptions {
 		contributions:        nil,
 		strict:               false,
 		keys:                 nil,
+		schemaURL:            "",
+		overwrite:            false,
+		fileMode:             defaultWriteFileMode,
 	}
 }

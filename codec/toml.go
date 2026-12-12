@@ -1,33 +1,21 @@
 package codec
 
 import (
-	"encoding"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/pelletier/go-toml/v2"
-)
 
-var errTOMLNilValue = errors.New("cannot encode a nil value")
+	"github.com/zigai/strata/internal/keyed"
+	"github.com/zigai/strata/internal/keypath"
+	"github.com/zigai/strata/internal/origins"
+)
 
 // TOML implements [Codec] for TOML documents using go-toml/v2.
 //
 // TOML is stateless and safe for concurrent use.
 type TOML struct{}
-
-type tomlTextValue struct {
-	value encoding.TextMarshaler
-}
-
-func (v tomlTextValue) MarshalText() ([]byte, error) {
-	text, err := v.value.MarshalText()
-	if err != nil {
-		return nil, fmt.Errorf("marshal text: %w", err)
-	}
-
-	return text, nil
-}
 
 // NewTOML returns a codec that decodes and encodes TOML documents.
 func NewTOML() *TOML {
@@ -53,7 +41,12 @@ func (c *TOML) Decode(data []byte, target any) error {
 		return fmt.Errorf("%w: toml unmarshal: %w", ErrMalformed, err)
 	}
 
-	return decodeOverlay("toml", tomlNode{value: doc}, target)
+	err := decodeOverlay("toml", tomlNode{value: doc}, target)
+	if err != nil {
+		attachTOMLLines(err, data)
+	}
+
+	return err
 }
 
 // Encode encodes value as TOML bytes.
@@ -65,16 +58,12 @@ func (c *TOML) Decode(data []byte, target any) error {
 // It returns an error wrapping the go-toml/v2 failure if value cannot be
 // represented in TOML.
 func (c *TOML) Encode(value any) ([]byte, error) {
-	keyed, err := keyedTOMLValue(value)
+	encoded, err := keyed.TOMLValue(value)
 	if err != nil {
 		return nil, fmt.Errorf("toml marshal: %w", err)
 	}
 
-	if err := validateTOMLValue(keyed); err != nil {
-		return nil, fmt.Errorf("toml marshal: %w", err)
-	}
-
-	data, err := toml.Marshal(keyed)
+	data, err := toml.Marshal(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("toml marshal: %w", err)
 	}
@@ -82,128 +71,40 @@ func (c *TOML) Encode(value any) ([]byte, error) {
 	return data, nil
 }
 
-func validateTOMLValue(value any) error {
-	if value == nil {
-		return errTOMLNilValue
+func attachTOMLLines(err error, data []byte) {
+	lines := origins.TOMLLines(data)
+	if len(lines) == 0 {
+		return
 	}
 
-	return validateTOMLElement(reflect.ValueOf(value), nil)
+	applyKeyErrorLines(err, lines)
 }
 
-func validateTOMLElement(v reflect.Value, active map[keyedVisit]bool) error {
-	if !v.IsValid() {
-		return errTOMLNilValue
+func applyKeyErrorLines(err error, lines map[jsontext.Pointer]int) {
+	if err == nil {
+		return
 	}
 
-	if v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer {
-		return validateTOMLIndirect(v, active)
-	}
-
-	if describesItself(v.Type()) {
-		return nil
-	}
-
-	//nolint:exhaustive // scalars cannot contain nil elements
-	switch v.Kind() {
-	case reflect.Map:
-		return validateTOMLMap(v, active)
-	case reflect.Slice, reflect.Array:
-		return validateTOMLSequence(v, active)
-	case reflect.Struct:
-		return validateTOMLStruct(v, active)
-	}
-
-	return nil
-}
-
-func validateTOMLIndirect(v reflect.Value, active map[keyedVisit]bool) error {
-	if v.IsNil() {
-		return errTOMLNilValue
-	}
-
-	if v.Kind() == reflect.Pointer {
-		visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: 0}
-		if active == nil {
-			active = make(map[keyedVisit]bool)
-		} else if active[visit] {
-			return errCyclicConfigurationValue
+	//nolint:errorlint // inspect each node in the error tree directly so every joined KeyError is updated
+	if keyErr, ok := err.(*KeyError); ok {
+		if keyErr.Line == 0 && keyErr.Key != "" {
+			if ptr, parseErr := keypath.Parse(keyErr.Key); parseErr == nil {
+				keyErr.Line = lines[ptr]
+			}
 		}
 
-		active[visit] = true
-		defer delete(active, visit)
+		return
 	}
 
-	return validateTOMLElement(v.Elem(), active)
-}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			applyKeyErrorLines(child, lines)
+		}
 
-func validateTOMLMap(v reflect.Value, active map[keyedVisit]bool) error {
-	if v.IsNil() {
-		return nil
+		return
 	}
 
-	visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: 0}
-	if active == nil {
-		active = make(map[keyedVisit]bool)
-	} else if active[visit] {
-		return errCyclicConfigurationValue
+	if inner := errors.Unwrap(err); inner != nil {
+		applyKeyErrorLines(inner, lines)
 	}
-
-	active[visit] = true
-	defer delete(active, visit)
-
-	for iter := v.MapRange(); iter.Next(); {
-		if err := validateTOMLElement(iter.Value(), active); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func validateTOMLSequence(v reflect.Value, active map[keyedVisit]bool) error {
-	if v.Kind() == reflect.Slice {
-		if v.IsNil() {
-			return nil
-		}
-
-		visit := keyedVisit{typ: v.Type(), pointer: uintptr(v.UnsafePointer()), length: v.Len()}
-		if active == nil {
-			active = make(map[keyedVisit]bool)
-		} else if active[visit] {
-			return errCyclicConfigurationValue
-		}
-
-		active[visit] = true
-		defer delete(active, visit)
-	}
-
-	for i := range v.Len() {
-		if err := validateTOMLElement(v.Index(i), active); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func validateTOMLStruct(v reflect.Value, active map[keyedVisit]bool) error {
-	typ := v.Type()
-	for i := range typ.NumField() {
-		sf := typ.Field(i)
-		if !sf.IsExported() || sf.Tag.Get("toml") == "-" {
-			continue
-		}
-
-		field := v.Field(i)
-		if (field.Kind() == reflect.Pointer || field.Kind() == reflect.Interface) &&
-			field.IsNil() {
-			continue
-		}
-
-		if err := validateTOMLElement(field, active); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }

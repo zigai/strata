@@ -65,7 +65,7 @@ func newRootCommand() *cobra.Command {
 	b.Flag(f, "db.port", "database port")
 	b.Flag(f, "db.max_conns", "maximum open connections")
 
-	// config show | set <key> <value> | init | path
+	// config show | set <key> <value> | unset <key> | init | path
 	root.AddCommand(serve, b.ConfigCommand())
 
 	return root

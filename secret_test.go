@@ -355,32 +355,33 @@ func TestMixedSecretCollectionsKeepPublicOrigins(t *testing.T) {
 func TestRecordSecretRedactsExistingAndDescendantOrigins(t *testing.T) {
 	t.Parallel()
 
-	meta := strata.NewMetadata()
-	meta.Record(
+	rec := strata.NewRecorder()
+	rec.Record(
 		strata.Origin{Key: "credentials", Source: strata.SourceDefault, RawValue: "private-value"},
 	)
-	meta.Record(
+	rec.Record(
 		strata.Origin{
 			Key:      "credentials.service",
 			Source:   strata.SourceEnv,
 			RawValue: "private-value",
 		},
 	)
-	meta.RecordSecret("credentials")
-	meta.Record(
+	rec.RecordSecret("credentials")
+	rec.Record(
 		strata.Origin{
 			Key:      "credentials.other",
 			Source:   strata.SourceFile,
 			RawValue: "private-value",
 		},
 	)
-	meta.Record(
+	rec.Record(
 		strata.Origin{
 			Key:      "credentials_public",
 			Source:   strata.SourceDefault,
 			RawValue: "public-value",
 		},
 	)
+	meta := rec.Metadata()
 
 	for _, key := range []string{"credentials", "credentials.service", "credentials.other"} {
 		origin, found := meta.Where(key)
@@ -805,11 +806,13 @@ func TestLiteralRedactedTextIsNotSecret(t *testing.T) {
 
 	path := writeFile(t, "config.toml", "tag = '[REDACTED]'\n")
 
-	cfg, meta, err := strata.LoadWithMetadata[struct{ Tag string }](
+	type tagConfig struct{ Tag string }
+
+	cfg, meta, err := strata.LoadWithMetadata[tagConfig](
 		strata.WithPath(path),
 		strata.WithFormats("toml"),
-		strata.WithContribution(func(_ any, meta *strata.Metadata) error {
-			meta.Record(
+		strata.WithContribution(func(_ *tagConfig, rec *strata.Recorder) error {
+			rec.Record(
 				strata.Origin{Key: "tag", Source: "custom", RawValue: "real-value"},
 			)
 

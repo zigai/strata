@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/zigai/strata/internal/keyed"
 )
 
 var (
@@ -20,8 +21,6 @@ var (
 //
 // YAML is stateless and safe for concurrent use.
 type YAML struct{}
-
-type yamlString string
 
 // NewYAML returns a codec that decodes and encodes YAML documents.
 func NewYAML() *YAML {
@@ -135,29 +134,15 @@ func derefType(typ reflect.Type) reflect.Type {
 // It returns an error wrapping the yaml.v3 failure if value cannot be
 // represented in YAML.
 func (c *YAML) Encode(value any) ([]byte, error) {
-	keyed, err := keyedValue(value, "yaml")
+	encoded, err := keyed.Value(value, "yaml")
 	if err != nil {
 		return nil, fmt.Errorf("yaml marshal: %w", err)
 	}
 
-	data, err := yaml.Marshal(keyed)
+	data, err := yaml.Marshal(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("yaml marshal: %w", err)
 	}
 
 	return data, nil
-}
-
-func (value yamlString) MarshalYAML() (any, error) {
-	text := string(value)
-	if !strings.Contains(text, "\n") {
-		return text, nil
-	}
-
-	return &yaml.Node{
-		Kind:  yaml.ScalarNode,
-		Tag:   "!!str",
-		Value: text,
-		Style: yaml.DoubleQuotedStyle,
-	}, nil
 }

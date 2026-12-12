@@ -2,6 +2,7 @@ package strata
 
 import (
 	"fmt"
+	"path/filepath"
 )
 
 const (
@@ -54,10 +55,8 @@ type Origin struct {
 	// name or flag name for those layers.
 	Path string
 
-	// Line is the line within Path that defined the key.
-	//
-	// NB: Only the YAML reader populates this. It walks a node tree that carries
-	// positions; the TOML and JSON readers report the file with no line.
+	// Line is the 1-based line within Path that defined the key, or 0 when
+	// unavailable (such as for defaults, environment variables, or flags).
 	Line int
 
 	// RawValue is diagnostic text, not necessarily valid configuration syntax.
@@ -83,4 +82,26 @@ func (o Origin) Location() string {
 	}
 
 	return string(o.Source)
+}
+
+// ResolvePath resolves path against the directory of the configuration file
+// that supplied this origin. An empty or already-absolute path is returned
+// unchanged, as is a path whose origin did not come from a file layer.
+func (o Origin) ResolvePath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+
+	switch o.Source {
+	case SourceSystem, SourceUser, SourceFile:
+		if o.Path == "" {
+			return path
+		}
+
+		return filepath.Join(filepath.Dir(o.Path), path)
+	case SourceDefault, SourceEnv, SourceStdin, SourceFlag:
+		return path
+	default:
+		return path
+	}
 }

@@ -143,7 +143,7 @@ func TestInitDirectives(t *testing.T) {
 			t.Fatalf("expected ErrFileExists, got %v", err)
 		}
 
-		err = strata.Init[demoConfig](p, strata.WithOverwrite(true))
+		err = strata.Init[demoConfig](p, strata.WithOverwrite())
 		if err != nil {
 			t.Fatalf("unexpected error with overwrite: %v", err)
 		}
@@ -375,7 +375,7 @@ func TestInitRejectsUnexportedMarshaledSecretEmbedding(t *testing.T) {
 	path := writeFile(t, "config.json", "{}\n")
 	if err := strata.Init[embeddedMarshaledSecretConfig](
 		path,
-		strata.WithOverwrite(true),
+		strata.WithOverwrite(),
 	); err == nil ||
 		!strings.Contains(err.Error(), "unexported custom-marshaled embedding") {
 		t.Fatalf("Init error = %v; want unsupported embedding", err)
@@ -672,7 +672,7 @@ func TestInitWritesAFormatAliasFile(t *testing.T) {
 		strata.WithFormatAlias(".conf", "toml"),
 	}
 
-	if err := strata.Init[aliasTemplateConfig](path, strata.WithLoadOptions(opts...)); err != nil {
+	if err := strata.Init[aliasTemplateConfig](path, opts...); err != nil {
 		t.Fatal(err)
 	}
 

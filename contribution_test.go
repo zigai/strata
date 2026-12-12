@@ -32,15 +32,10 @@ func TestWithContributionOverridesLowerLayers(t *testing.T) {
 
 	target, meta, err := strata.LoadWithMetadata[simpleConfig](
 		strata.WithPath(filePath),
-		strata.WithContribution(func(target any, meta *strata.Metadata) error {
-			cfg, ok := target.(*simpleConfig)
-			if !ok {
-				return errors.New("target is not *simpleConfig")
-			}
-
+		strata.WithContribution(func(cfg *simpleConfig, rec *strata.Recorder) error {
 			cfg.Port = 9090
 
-			meta.Record(strata.Origin{
+			rec.Record(strata.Origin{
 				Key:      portKey,
 				Source:   strata.SourceFlag,
 				Path:     "--port",
@@ -85,12 +80,7 @@ func TestWithContributionCanSatisfyValidation(t *testing.T) {
 
 	target, err := strata.Load[contributionValidatedConfig](
 		strata.WithPath(filePath),
-		strata.WithContribution(func(target any, _ *strata.Metadata) error {
-			cfg, ok := target.(*contributionValidatedConfig)
-			if !ok {
-				return errors.New("target is not *contributionValidatedConfig")
-			}
-
+		strata.WithContribution(func(cfg *contributionValidatedConfig, _ *strata.Recorder) error {
 			cfg.Port = 8080
 
 			return nil
@@ -113,12 +103,7 @@ func TestWithContributionCanViolateValidation(t *testing.T) {
 
 	_, err := strata.Load[contributionValidatedConfig](
 		strata.WithPath(filePath),
-		strata.WithContribution(func(target any, _ *strata.Metadata) error {
-			cfg, ok := target.(*contributionValidatedConfig)
-			if !ok {
-				return errors.New("target is not *contributionValidatedConfig")
-			}
-
+		strata.WithContribution(func(cfg *contributionValidatedConfig, _ *strata.Recorder) error {
 			cfg.Port = 80
 
 			return nil
@@ -140,12 +125,7 @@ func TestLoadReturnsZeroValueAfterContributionError(t *testing.T) {
 	errExpected := errors.New("contribution exploded")
 
 	got, meta, err := strata.LoadWithMetadata[simpleConfig](
-		strata.WithContribution(func(target any, _ *strata.Metadata) error {
-			cfg, ok := target.(*simpleConfig)
-			if !ok {
-				return errors.New("target is not *simpleConfig")
-			}
-
+		strata.WithContribution(func(cfg *simpleConfig, _ *strata.Recorder) error {
 			cfg.Port = 9090
 
 			return errExpected
@@ -168,23 +148,12 @@ func TestWithContributionMultipleInOrder(t *testing.T) {
 	}
 
 	target, err := strata.Load[orderedConfig](
-		strata.WithContribution(func(target any, _ *strata.Metadata) error {
-			cfg, ok := target.(*orderedConfig)
-			if !ok {
-				return errors.New("target is not *orderedConfig")
-			}
-
+		strata.WithContribution(func(cfg *orderedConfig, _ *strata.Recorder) error {
 			cfg.Order = append(cfg.Order, 1)
 
 			return nil
 		}),
-		strata.WithContribution(nil),
-		strata.WithContribution(func(target any, _ *strata.Metadata) error {
-			cfg, ok := target.(*orderedConfig)
-			if !ok {
-				return errors.New("target is not *orderedConfig")
-			}
-
+		strata.WithContribution(func(cfg *orderedConfig, _ *strata.Recorder) error {
 			cfg.Order = append(cfg.Order, 2)
 
 			return nil
@@ -210,16 +179,11 @@ func TestWithContributionSeesEnvironmentValues(t *testing.T) {
 
 	got, meta, err := strata.LoadWithMetadata[envConfig](
 		strata.WithEnvPrefix("CONTRIB_"),
-		strata.WithContribution(func(target any, meta *strata.Metadata) error {
-			cfg, ok := target.(*envConfig)
-			if !ok {
-				return errors.New("target is not *envConfig")
-			}
-
+		strata.WithContribution(func(cfg *envConfig, rec *strata.Recorder) error {
 			seen = cfg.Port
 			cfg.Port++
 
-			meta.Record(
+			rec.Record(
 				strata.Origin{
 					Key:      portKey,
 					Source:   strata.SourceFlag,
@@ -243,4 +207,29 @@ func TestWithContributionSeesEnvironmentValues(t *testing.T) {
 	if origin, ok := meta.Where(portKey); !ok || origin.Source != strata.SourceFlag {
 		t.Fatalf("port origin = %+v, want SourceFlag", origin)
 	}
+}
+
+func TestWithContributionTypeMismatchAndNilPanic(t *testing.T) {
+	t.Parallel()
+
+	type otherConfig struct {
+		Host string
+	}
+
+	_, err := strata.Load[contributionValidatedConfig](
+		strata.WithContribution(func(_ *otherConfig, _ *strata.Recorder) error {
+			return nil
+		}),
+	)
+	if !errors.Is(err, strata.ErrContributionTypeMismatch) {
+		t.Fatalf("Load err = %v, want ErrContributionTypeMismatch", err)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("WithContribution(nil) did not panic")
+		}
+	}()
+
+	strata.WithContribution[contributionValidatedConfig](nil)
 }

@@ -15,7 +15,7 @@ func syncTarget(
 	cmd *cli.Command,
 	root reflect.Value,
 	target *plan.Leaf,
-	meta *strata.Metadata,
+	rec *strata.Recorder,
 ) error {
 	if !cmd.IsSet(target.FlagName) {
 		return nil
@@ -38,7 +38,7 @@ func syncTarget(
 		return fmt.Errorf("synchronize %s from --%s: %w", target.FieldName, target.FlagName, err)
 	}
 
-	recordOrigin(meta, target, rawFlagValue(cmd, target.FlagName))
+	recordOrigin(rec, target, rawFlagValue(cmd, target.FlagName))
 
 	return nil
 }
@@ -223,8 +223,8 @@ func rawFlagValue(cmd *cli.Command, name string) string {
 	return fmt.Sprint(cmd.Value(name))
 }
 
-func recordOrigin(meta *strata.Metadata, target *plan.Leaf, raw string) {
-	if meta == nil {
+func recordOrigin(rec *strata.Recorder, target *plan.Leaf, raw string) {
+	if rec == nil {
 		return
 	}
 
@@ -232,7 +232,7 @@ func recordOrigin(meta *strata.Metadata, target *plan.Leaf, raw string) {
 		raw = "[REDACTED]"
 	}
 
-	meta.Record(strata.Origin{
+	rec.Record(strata.Origin{
 		Key:      keypath.Format(target.ConfigKey),
 		Source:   strata.SourceFlag,
 		Path:     "--" + target.FlagName,
