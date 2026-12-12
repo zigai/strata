@@ -438,26 +438,32 @@ func addSchemaComments(comments map[string]string, source schemaCommentSource) e
 	}
 
 	found := false
+	wantTest := strings.HasSuffix(source.packagePath, "_test")
+	fset := token.NewFileSet()
 
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
 			continue
 		}
 
-		filename := filepath.Join(directory, entry.Name())
+		if !wantTest && strings.HasSuffix(name, "_test.go") {
+			continue
+		}
 
-		file, err := parser.ParseFile(token.NewFileSet(), filename, nil, parser.ParseComments)
+		filename := filepath.Join(directory, name)
+
+		file, err := parser.ParseFile(
+			fset,
+			filename,
+			nil,
+			parser.ParseComments|parser.SkipObjectResolution,
+		)
 		if err != nil {
 			return fmt.Errorf("parse comment source: %w", err)
 		}
 
-		if strings.HasSuffix(
-			file.Name.Name,
-			"_test",
-		) != strings.HasSuffix(
-			source.packagePath,
-			"_test",
-		) {
+		if strings.HasSuffix(file.Name.Name, "_test") != wantTest {
 			continue
 		}
 
