@@ -129,6 +129,12 @@ func (b *Binding[T]) ConfigFlag() cli.Flag {
 // it to the root command's Before hook. Commands created by ConfigCommand for
 // set, init, and path skip loading so they can repair an invalid file.
 func (b *Binding[T]) Before(ctx context.Context, cmd *cli.Command) (context.Context, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ctx, fmt.Errorf("load configuration: %w", err)
+		}
+	}
+
 	b.appName = cmd.Root().Name
 
 	selected := cmd.Root()

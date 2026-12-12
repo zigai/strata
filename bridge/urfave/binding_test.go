@@ -385,3 +385,54 @@ func TestSecretFlagPanicQuotesKey(t *testing.T) {
 	binding := strataurfave.Bind(&cfg)
 	binding.Flag(`api"key`, "secret")
 }
+
+func TestUrfaveCanceledContextSkipsLoadAndAction(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("port = 42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg bridgetest.Config
+
+	contributionRan := false
+	actionRan := false
+
+	b := strataurfave.Bind(
+		&cfg,
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithContribution(func(any, *strata.Metadata) error {
+			contributionRan = true
+			return nil
+		}),
+	)
+	root := &cli.Command{
+		Name:      bridgetest.AppName,
+		Before:    b.Before,
+		Writer:    io.Discard,
+		ErrWriter: io.Discard,
+		Action: func(context.Context, *cli.Command) error {
+			actionRan = true
+			return nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := root.Run(ctx, []string{bridgetest.AppName})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want context.Canceled", err)
+	}
+
+	if contributionRan || actionRan || cfg.Port != 0 {
+		t.Fatalf(
+			"ran with canceled context: contribution=%t action=%t port=%d",
+			contributionRan,
+			actionRan,
+			cfg.Port,
+		)
+	}
+}
