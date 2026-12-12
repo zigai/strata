@@ -127,8 +127,11 @@ func (b *schemaBuilder) root(typ reflect.Type) *jsonschema.Schema {
 	schema.Version = jsonschema.Version
 	schema.ID = jsonschema.ID("https://" + base.PkgPath()).Add(layout.ToSnakeCase(base.Name()))
 
-	// Init writes a JSON template's schema URL into this property.
-	schema.Properties.Set(jsonSchemaProperty, &jsonschema.Schema{Type: "string"})
+	// Init writes a JSON template's schema URL into this property unless the
+	// struct declares its own $schema field.
+	if _, declared := schema.Properties.Get(jsonSchemaProperty); !declared {
+		schema.Properties.Set(jsonSchemaProperty, &jsonschema.Schema{Type: "string"})
+	}
 
 	if len(b.definitions) > 0 {
 		schema.Definitions = b.definitions
@@ -465,7 +468,7 @@ func schemaStandInType(typ reflect.Type) (reflect.Type, []schemaSourceField, str
 		)
 	}
 
-	if structLayout.Rest == nil {
+	if structLayout.Rest == nil || schemaFieldExcluded(structLayout.Rest.Member.Field) {
 		return reflect.StructOf(fields), sources, "", nil
 	}
 

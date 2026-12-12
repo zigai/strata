@@ -925,3 +925,39 @@ func TestSchemaPreservesJSONStringOption(t *testing.T) {
 		t.Errorf("flag type = %q, want string", doc.Properties["flag"].Type)
 	}
 }
+
+func TestSchemaPreservesDeclaredDollarSchemaAndHonorsExcludedInlineMap(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Schema string            `json:"$schema" jsonschema:"description=custom schema url"`
+		Port   int               `json:"port"`
+		Extra  map[string]string `strata:",inline" jsonschema:"-"`
+	}
+
+	data, err := strata.Schema[config]()
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+
+	var doc struct {
+		AdditionalProperties any `json:"additionalProperties"`
+		Properties           map[string]struct {
+			Description string `json:"description"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("Unmarshal schema: %v", err)
+	}
+
+	if got := doc.Properties["$schema"].Description; got != "custom schema url" {
+		t.Errorf("$schema description = %q, want %q", got, "custom schema url")
+	}
+
+	if doc.AdditionalProperties != false {
+		t.Errorf(
+			"additionalProperties = %#v, want false for jsonschema:\"-\" inline map",
+			doc.AdditionalProperties,
+		)
+	}
+}
