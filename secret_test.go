@@ -830,3 +830,63 @@ func TestLiteralRedactedTextIsNotSecret(t *testing.T) {
 		t.Fatalf("Where(tag) = %+v, %t; want custom real-value", origin, found)
 	}
 }
+
+func TestSecretMapKeysAreRedactedAndOmittedFromInit(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Host   string                `strata:"host"`
+		Tokens map[strata.Secret]int `strata:"tokens"`
+		AnyMap map[any]string        `strata:"any_map"`
+	}
+
+	defaults := config{
+		Host:   "localhost",
+		Tokens: map[strata.Secret]int{"super-secret-key": 1},
+		AnyMap: map[any]string{strata.Secret("dyn-secret-key"): "ok"},
+	}
+
+	_, meta, err := strata.LoadWithMetadata[config](
+		strata.WithDefaults(defaults),
+		strata.WithoutFileDiscovery(),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithMetadata defaults: %v", err)
+	}
+
+	for _, key := range []string{"tokens", "any_map"} {
+		origin, ok := meta.Where(key)
+		if !ok || !origin.IsSecret || origin.RawValue != "[REDACTED]" {
+			t.Errorf("Where(%s) = %+v, %t; want redacted secret", key, origin, ok)
+		}
+	}
+
+	// Decode error on map[strata.Secret]int must also redact the failure.
+	_, err = strata.Load[config](
+		strata.WithPath("-"),
+		strata.WithFormats("json"),
+		strata.WithStdin(strings.NewReader(`{"tokens":{"super-secret-key":"not-an-int"}}`)),
+	)
+	if err == nil {
+		t.Fatal("Load invalid secret-keyed map succeeded, want error")
+	}
+
+	if strings.Contains(err.Error(), "not-an-int") {
+		t.Errorf("decode error leaked value: %v", err)
+	}
+
+	// Init must omit the map[strata.Secret]int field entirely.
+	initPath := filepath.Join(t.TempDir(), "config.json")
+	if err := strata.Init[config](initPath); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	data, err := os.ReadFile(initPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(data), "tokens") {
+		t.Errorf("Init template included secret-keyed map field:\n%s", data)
+	}
+}

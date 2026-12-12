@@ -210,7 +210,7 @@ func containsSecretValues(src reflect.Value, seen map[secretVisit]bool) bool {
 		}
 	case reflect.Map:
 		for iter := src.MapRange(); iter.Next(); {
-			if containsSecrets(iter.Value(), seen) {
+			if containsSecrets(iter.Key(), seen) || containsSecrets(iter.Value(), seen) {
 				return true
 			}
 		}

@@ -118,18 +118,29 @@ func IsSecret(f reflect.StructField) bool {
 }
 
 func IsSecretType(typ reflect.Type) bool {
-	var visited []reflect.Type
-	for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Map ||
-		typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array {
-		if slices.Contains(visited, typ) {
-			break
-		}
+	return isSecretType(typ, nil)
+}
 
-		visited = append(visited, typ)
-		typ = typ.Elem()
+func isSecretType(typ reflect.Type, visited []reflect.Type) bool {
+	if typ == nil || slices.Contains(visited, typ) {
+		return false
 	}
 
-	return typ.PkgPath() == "github.com/zigai/strata" && typ.Name() == "Secret"
+	if typ.PkgPath() == "github.com/zigai/strata" && typ.Name() == "Secret" {
+		return true
+	}
+
+	visited = append(visited, typ)
+
+	//nolint:exhaustive // only composite types can contain a Secret
+	switch typ.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return isSecretType(typ.Elem(), visited)
+	case reflect.Map:
+		return isSecretType(typ.Key(), visited) || isSecretType(typ.Elem(), visited)
+	default:
+		return false
+	}
 }
 
 func shouldInsertUnderscore(s string, i int, n int) bool {

@@ -92,6 +92,9 @@ func keyNodeFor(typ reflect.Type, nodes map[reflect.Type]*keyNode) *keyNode {
 
 	if typ.Kind() == reflect.Map || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array {
 		node.element = keyNodeFor(typ.Elem(), nodes)
+		if typ.Kind() == reflect.Map && layout.IsSecretType(typ.Key()) {
+			node.secret = true
+		}
 	} else if layout.IsNestedStructType(typ) {
 		structLayout := layout.Of(typ)
 
