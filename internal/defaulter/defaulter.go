@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/zigai/strata/internal/keypath"
@@ -19,6 +20,8 @@ var (
 	ErrInvalidTarget = errors.New("target must be a non-nil pointer to a struct")
 
 	ErrSetDefaultsPanicked = errors.New("set defaults panicked")
+
+	promotedDefaults sync.Map // reflect.Type -> bool
 )
 
 type Defaulter interface {
@@ -44,6 +47,7 @@ type visitor struct {
 	report    func(key jsontext.Pointer, rawVal string, secret bool)
 	apply     bool
 	fill      bool
+	root      pointerVisit
 	defaulted map[pointerVisit]bool
 }
 
@@ -54,6 +58,22 @@ type scope struct {
 	key    jsontext.Pointer
 	layout *layout.Struct
 	index  []int
+}
+
+func (v *visitor) markDefaulted(visit pointerVisit) {
+	if v.defaulted == nil {
+		v.defaulted = map[pointerVisit]bool{v.root: true}
+	}
+
+	v.defaulted[visit] = true
+}
+
+func (v *visitor) isDefaulted(visit pointerVisit) bool {
+	if visit == v.root {
+		return true
+	}
+
+	return v.defaulted[visit]
 }
 
 // Apply calls SetDefaults on target and on every nested struct, innermost
@@ -77,8 +97,13 @@ func Apply(target any) error {
 
 	ensureEmbeddedPointers(elem)
 
-	v := &visitor{report: nil, apply: true, fill: false, defaulted: make(map[pointerVisit]bool)}
-	v.defaulted[visitOf(val)] = true
+	v := &visitor{
+		report:    nil,
+		apply:     true,
+		fill:      false,
+		root:      visitOf(val),
+		defaulted: nil,
+	}
 	at := rootScope(elem.Type())
 
 	if err := recurseDefaults(elem, at, v, false, nil, nil); err != nil {
@@ -103,7 +128,13 @@ func Report(target any, onDefault func(key jsontext.Pointer, rawVal string, secr
 	return recurseDefaults(
 		val.Elem(),
 		rootScope(val.Elem().Type()),
-		&visitor{report: onDefault, apply: false, fill: false, defaulted: nil},
+		&visitor{
+			report:    onDefault,
+			apply:     false,
+			fill:      false,
+			root:      pointerVisit{typ: nil, pointer: 0},
+			defaulted: nil,
+		},
 		false,
 		nil,
 		nil,
@@ -111,7 +142,7 @@ func Report(target any, onDefault func(key jsontext.Pointer, rawVal string, secr
 }
 
 func ContainsSecrets(src reflect.Value) bool {
-	return containsSecrets(src, make(map[secretVisit]bool))
+	return containsSecrets(src, nil)
 }
 
 func containsSecrets(src reflect.Value, seen map[secretVisit]bool) bool {
@@ -119,7 +150,8 @@ func containsSecrets(src reflect.Value, seen map[secretVisit]bool) bool {
 		return true
 	}
 
-	if src.Kind() == reflect.Pointer || src.Kind() == reflect.Map || src.Kind() == reflect.Slice {
+	switch src.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
 		if src.IsNil() {
 			return false
 		}
@@ -129,11 +161,36 @@ func containsSecrets(src reflect.Value, seen map[secretVisit]bool) bool {
 			visit.length = src.Len()
 		}
 
-		if seen[visit] {
+		if seen == nil {
+			seen = make(map[secretVisit]bool)
+		} else if seen[visit] {
 			return false
 		}
 
 		seen[visit] = true
+	case reflect.Interface, reflect.Struct, reflect.Array:
+	case reflect.Invalid,
+		reflect.Bool,
+		reflect.Int,
+		reflect.Int8,
+		reflect.Int16,
+		reflect.Int32,
+		reflect.Int64,
+		reflect.Uint,
+		reflect.Uint8,
+		reflect.Uint16,
+		reflect.Uint32,
+		reflect.Uint64,
+		reflect.Uintptr,
+		reflect.Float32,
+		reflect.Float64,
+		reflect.Complex64,
+		reflect.Complex128,
+		reflect.Chan,
+		reflect.Func,
+		reflect.String,
+		reflect.UnsafePointer:
+		return false
 	}
 
 	return containsSecretValues(src, seen)
@@ -209,20 +266,33 @@ func ensureEmbeddedPointersVisited(val reflect.Value, visited map[reflect.Type]b
 		return
 	}
 
-	if visited == nil {
-		visited = make(map[reflect.Type]bool)
-	}
-
-	visited[typ] = true
-	defer delete(visited, typ)
+	pushed := false
+	defer func() {
+		if pushed {
+			delete(visited, typ)
+		}
+	}()
 
 	for i := range val.NumField() {
 		sf := typ.Field(i)
+		if !sf.Anonymous {
+			continue
+		}
+
 		field := val.Field(i)
 
 		elemType, ok := embeddedPointerElem(field, sf)
 		if !ok || visited[elemType] {
 			continue
+		}
+
+		if !pushed {
+			if visited == nil {
+				visited = make(map[reflect.Type]bool)
+			}
+
+			visited[typ] = true
+			pushed = true
 		}
 
 		if field.IsNil() {
@@ -287,12 +357,20 @@ func (at scope) nested(key string, typ reflect.Type) scope {
 func (at scope) owns(member layout.Member) bool {
 	field, ok := at.layout.Field(member.Key)
 
-	return ok && slices.Equal(field.Index, append(slices.Clone(at.index), member.Field.Index...))
+	return ok && indexEquals(at.index, member.Field.Index, field.Index)
 }
 
 func (at scope) ownsRest(member layout.Member) bool {
 	return at.layout.Rest != nil &&
-		slices.Equal(at.layout.Rest.Index, append(slices.Clone(at.index), member.Field.Index...))
+		indexEquals(at.index, member.Field.Index, at.layout.Rest.Index)
+}
+
+func indexEquals(prefix []int, tail []int, target []int) bool {
+	if len(prefix)+len(tail) != len(target) {
+		return false
+	}
+
+	return slices.Equal(prefix, target[:len(prefix)]) && slices.Equal(tail, target[len(prefix):])
 }
 
 func recurseMember(
@@ -503,9 +581,27 @@ func setDefaults(
 		return scopeError(at.key, err)
 	}
 
-	fill := &visitor{report: nil, apply: false, fill: true, defaulted: v.defaulted}
+	elem := ptr.Elem()
+	if !hasNestedStruct(elem.Type()) {
+		return nil
+	}
 
-	return recurseDefaults(ptr.Elem(), at, fill, false, activeTypes, activePtrs)
+	fill := &visitor{report: nil, apply: false, fill: true, root: v.root, defaulted: v.defaulted}
+
+	err := recurseDefaults(elem, at, fill, false, activeTypes, activePtrs)
+	v.defaulted = fill.defaulted
+
+	return err
+}
+
+func hasNestedStruct(typ reflect.Type) bool {
+	for _, member := range layout.MembersOf(typ) {
+		if member.Promoted || layout.IsNestedStructType(member.Field.Type) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // adopt runs the defaults of a struct that a SetDefaults call allocated on
@@ -522,8 +618,9 @@ func adopt(
 	before := make(map[pointerVisit]reflect.Value)
 	snapshot(field, before)
 
-	apply := &visitor{report: nil, apply: true, fill: false, defaulted: v.defaulted}
-	v.defaulted[visitOf(field)] = true
+	v.markDefaulted(visitOf(field))
+	apply := &visitor{report: nil, apply: true, fill: false, root: v.root, defaulted: v.defaulted}
+
 	ensureEmbeddedPointers(field.Elem())
 
 	if err := recurseDefaults(field.Elem(), at, apply, false, activeTypes, activePtrs); err != nil {
@@ -533,6 +630,8 @@ func adopt(
 	if err := setDefaults(field, at, apply, activeTypes, activePtrs); err != nil {
 		return err
 	}
+
+	v.defaulted = apply.defaulted
 
 	restored := map[pointerVisit]bool{visitOf(field): true}
 	restoreSetFields(field.Elem(), before[visitOf(field)], before, restored)
@@ -644,7 +743,13 @@ func handlePointerStructField(
 			return recurseDefaults(
 				reflect.New(elemType).Elem(),
 				at,
-				&visitor{report: v.report, apply: false, fill: false, defaulted: nil},
+				&visitor{
+					report:    v.report,
+					apply:     false,
+					fill:      false,
+					root:      pointerVisit{typ: nil, pointer: 0},
+					defaulted: nil,
+				},
 				inheritedSecret,
 				activeTypes,
 				activePtrs,
@@ -662,7 +767,7 @@ func handlePointerStructField(
 	activePtrs = append(activePtrs, ptr)
 	defer func() { activePtrs = activePtrs[:len(activePtrs)-1] }()
 
-	if v.fill && !v.defaulted[visitOf(field)] {
+	if v.fill && !v.isDefaulted(visitOf(field)) {
 		return adopt(field, at, v, activeTypes, activePtrs)
 	}
 
@@ -670,11 +775,11 @@ func handlePointerStructField(
 		return recurseDefaults(field.Elem(), at, v, inheritedSecret, activeTypes, activePtrs)
 	}
 
-	if v.defaulted[visitOf(field)] {
+	if v.isDefaulted(visitOf(field)) {
 		return nil
 	}
 
-	v.defaulted[visitOf(field)] = true
+	v.markDefaulted(visitOf(field))
 	ensureEmbeddedPointers(field.Elem())
 
 	if err := recurseDefaults(
@@ -714,7 +819,7 @@ func initNilStructPointer(
 	newVal := reflect.New(elemType)
 	ensureEmbeddedPointers(newVal.Elem())
 	field.Set(newVal)
-	v.defaulted[visitOf(newVal)] = true
+	v.markDefaulted(visitOf(newVal))
 
 	if err := recurseDefaults(
 		newVal.Elem(),
@@ -756,6 +861,18 @@ func isPromotedSetDefaults(target any) bool {
 }
 
 func declaresPromotedSetDefaults(t reflect.Type, elem reflect.Type) bool {
+	if cached, ok := promotedDefaults.Load(t); ok {
+		promoted, _ := cached.(bool)
+		return promoted
+	}
+
+	promoted := computePromotedSetDefaults(t, elem)
+	promotedDefaults.Store(t, promoted)
+
+	return promoted
+}
+
+func computePromotedSetDefaults(t reflect.Type, elem reflect.Type) bool {
 	if elem.Kind() == reflect.Struct && elem.Name() == "" {
 		return true
 	}
