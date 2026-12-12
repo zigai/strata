@@ -4,6 +4,7 @@ package clone
 
 import (
 	"reflect"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -18,6 +19,8 @@ var shared = map[reflect.Type]bool{
 	reflect.TypeOf(reflect.TypeFor[int]()): true,
 	reflect.TypeFor[reflect.Value]():       true,
 }
+
+var copyableRefs sync.Map // reflect.Type -> bool
 
 type reference struct {
 	typ     reflect.Type
@@ -92,14 +95,55 @@ func (c *cloner) copyStruct(dst reflect.Value, src reflect.Value) {
 	dst.Set(src)
 
 	for i := range src.NumField() {
+		fieldType := src.Type().Field(i).Type
+		if !hasCopyableRef(fieldType) {
+			continue
+		}
+
 		field := settable(dst.Field(i))
 
 		// The field already holds the source's value; copy it aside so it can
 		// be read back while the field is overwritten.
-		original := reflect.New(field.Type()).Elem()
+		original := reflect.New(fieldType).Elem()
 		original.Set(field)
 
 		c.copyInto(field, original)
+	}
+}
+
+func hasCopyableRef(typ reflect.Type) bool {
+	if cached, ok := copyableRefs.Load(typ); ok {
+		has, _ := cached.(bool)
+		return has
+	}
+
+	has := computeCopyableRef(typ)
+	copyableRefs.Store(typ, has)
+
+	return has
+}
+
+func computeCopyableRef(typ reflect.Type) bool {
+	if shared[typ] {
+		return false
+	}
+
+	//nolint:exhaustive // scalar kinds contain no pointers, maps, slices, or interfaces
+	switch typ.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
+		return true
+	case reflect.Array:
+		return hasCopyableRef(typ.Elem())
+	case reflect.Struct:
+		for field := range typ.Fields() {
+			if hasCopyableRef(field.Type) {
+				return true
+			}
+		}
+
+		return false
+	default:
+		return false
 	}
 }
 
