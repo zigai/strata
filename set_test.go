@@ -2058,3 +2058,44 @@ func TestSetWritesANamedPointerSliceThroughItsSerializer(t *testing.T) {
 		t.Fatalf("tags = %v, want [1 2]", got.Tags)
 	}
 }
+
+func TestSetAcceptsTimeValueForTimeField(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		When time.Time
+	}
+
+	when := time.Date(2024, 3, 1, 12, 30, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		ext  string
+		body string
+	}{
+		{".toml", "when = 2020-01-01T00:00:00Z\n"},
+		{".yaml", "when: 2020-01-01T00:00:00Z\n"},
+		{".json", `{"when": "2020-01-01T00:00:00Z"}` + "\n"},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			t.Parallel()
+
+			path := writeFile(t, "config"+tc.ext, tc.body)
+
+			if err := strata.Set[config](path, "when", when); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+
+			got, err := strata.Load[config](
+				strata.WithPath(path),
+				strata.WithFormats(tc.ext),
+			)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			if !got.When.Equal(when) {
+				t.Fatalf("When = %v, want %v", got.When, when)
+			}
+		})
+	}
+}

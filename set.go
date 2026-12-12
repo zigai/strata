@@ -32,6 +32,7 @@ var (
 	errNotNumber         = errors.New("is not a number")
 	errNotDuration       = errors.New("is not a duration")
 	errOutOfRange        = errors.New("is out of range for")
+	errTargetNotRegular  = errors.New("target configuration path is not a regular file")
 )
 
 type unknownSetKeyError struct {
@@ -234,8 +235,8 @@ func editFile(targetPath string, edits []fileEdit, opts *loadOptions) (err error
 		return nil
 	}
 
-	if _, statErr := os.Stat(targetPath); statErr != nil {
-		return fmt.Errorf("open target configuration %s: %w", targetPath, statErr)
+	if err := ensureRegularTarget(targetPath); err != nil {
+		return err
 	}
 
 	lock, err := atomicfile.Acquire(targetPath)
@@ -278,7 +279,28 @@ func editFile(targetPath string, edits []fileEdit, opts *loadOptions) (err error
 	return nil
 }
 
+func ensureRegularTarget(targetPath string) error {
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		return fmt.Errorf("open target configuration %s: %w", targetPath, err)
+	}
+
+	if info.IsDir() {
+		return fmt.Errorf("%w: %s", ErrPathIsDirectory, targetPath)
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s", errTargetNotRegular, targetPath)
+	}
+
+	return nil
+}
+
 func readTarget(targetPath string, maxFileSize int64) ([]byte, os.FileMode, error) {
+	if err := ensureRegularTarget(targetPath); err != nil {
+		return nil, 0, err
+	}
+
 	f, err := os.Open(targetPath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open target configuration %s: %w", targetPath, err)
@@ -320,14 +342,14 @@ func typedEditValue(typ reflect.Type, value any) (any, error) {
 		return nil, fmt.Errorf("%w: cannot decode %T as %s", errInvalidEditValue, value, typ)
 	}
 
+	if v.Type().AssignableTo(typ) {
+		return value, nil
+	}
+
 	if typ == reflect.TypeFor[time.Duration]() ||
 		reflect.PointerTo(typ).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) ||
 		isScalarKind(typ.Kind()) {
 		return typedEditString(typ, fmt.Sprint(value))
-	}
-
-	if v.Type().AssignableTo(typ) {
-		return value, nil
 	}
 
 	if v.Type().ConvertibleTo(typ) && (typ.Kind() == reflect.Slice || typ.Kind() == reflect.Map) {
