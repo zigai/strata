@@ -1052,6 +1052,7 @@ func TestSetUsesSymlinkTargetFormat(t *testing.T) {
 	}{
 		{name: "JSON target", target: "actual.json", link: "config.yaml", document: `{"db":{"port":9000}}`},
 		{name: "TOML target", target: "actual.toml", link: "config.json", document: "[db]\nport = 9000\n"},
+		{name: "extensionless target", target: "settings", link: "config.toml", document: "[db]\nport = 9000\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -1067,9 +1068,14 @@ func TestSetUsesSymlinkTargetFormat(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			loadPath := path
+			if filepath.Ext(loadPath) == "" {
+				loadPath = link
+			}
+
 			got, err := strata.Load[config](
-				strata.WithPath(path),
-				strata.WithFormats(filepath.Ext(path)),
+				strata.WithPath(loadPath),
+				strata.WithFormats(filepath.Ext(loadPath)),
 			)
 			if err != nil {
 				t.Fatal(err)

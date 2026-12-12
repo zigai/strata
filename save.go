@@ -46,6 +46,9 @@ func Save[T any](targetPath string, cfg T, opts ...SaveOption) (err error) {
 	}
 
 	ext := normalizeExt(filepath.Ext(resolvedPath))
+	if ext == "" {
+		ext = normalizeExt(filepath.Ext(targetPath))
+	}
 
 	c, ok := builtinFormats.Get(ext)
 	if !ok {

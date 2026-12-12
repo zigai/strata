@@ -192,7 +192,15 @@ func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 		edits = append(edits, fileEdit{key: key, value: typed, secret: secret})
 	}
 
-	return editFile(resolvedPath, edits, options)
+	return editFile(resolvedPath, editFormat(options, resolvedPath, targetPath), edits, options)
+}
+
+func editFormat(opts *loadOptions, resolvedPath string, targetPath string) string {
+	if ext := opts.fileFormat(resolvedPath); ext != "" {
+		return ext
+	}
+
+	return opts.fileFormat(targetPath)
 }
 
 func (e *unknownSetKeyError) Error() string { return e.path + ": " + e.unknown.String() }
@@ -230,7 +238,7 @@ func setBytes(format string, data []byte, key jsontext.Pointer, val any) ([]byte
 	}
 }
 
-func editFile(targetPath string, edits []fileEdit, opts *loadOptions) (err error) {
+func editFile(targetPath string, ext string, edits []fileEdit, opts *loadOptions) (err error) {
 	if len(edits) == 0 {
 		return nil
 	}
@@ -255,7 +263,6 @@ func editFile(targetPath string, edits []fileEdit, opts *loadOptions) (err error
 		return err
 	}
 
-	ext := opts.fileFormat(targetPath)
 	for _, change := range edits {
 		data, err = setBytes(ext, data, change.key, change.value)
 		if err != nil {

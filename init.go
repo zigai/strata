@@ -105,6 +105,9 @@ func Init[T any](targetPath string, opts ...InitOption) (err error) {
 	}
 
 	ext := load.fileFormat(resolvedPath)
+	if ext == "" {
+		ext = load.fileFormat(targetPath)
+	}
 
 	template, err := codec.OmitSecrets(target, formatName(ext))
 	if err != nil {
