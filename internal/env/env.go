@@ -295,6 +295,8 @@ func bindEnvStruct(
 	activeTypes = append(activeTypes, typ)
 	defer func() { activeTypes = activeTypes[:len(activeTypes)-1] }()
 
+	var errs []error
+
 	for _, member := range layout.MembersOf(typ) {
 		if member.Rest || !member.Field.IsExported() && !member.Promoted {
 			continue
@@ -311,11 +313,11 @@ func bindEnvStruct(
 			activeTypes,
 			activePtrs,
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func bindMember(

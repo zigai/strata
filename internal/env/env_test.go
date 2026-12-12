@@ -2,6 +2,7 @@ package env_test
 
 import (
 	"encoding/json/jsontext"
+	"errors"
 	"maps"
 	"net/netip"
 	"strings"
@@ -349,5 +350,41 @@ func TestApplyBindsInlineFieldsUnderTheirOwnKeys(t *testing.T) {
 		want,
 	) {
 		t.Fatalf("bound keys = %v, want %v", bound, want)
+	}
+}
+
+func TestApplyCollectsAllInvalidEnvErrors(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Port    int           `strata:"port"`
+		Enabled bool          `strata:"enabled"`
+		Timeout time.Duration `strata:"timeout"`
+	}
+
+	values := map[string]string{
+		"APP_PORT":    "not-an-int",
+		"APP_ENABLED": "maybe",
+		"APP_TIMEOUT": "forever",
+	}
+
+	var cfg config
+
+	err := env.Apply(&cfg, env.Options{
+		Prefix: "APP_",
+		Lookup: func(name string) (string, bool) {
+			v, ok := values[name]
+			return v, ok
+		},
+		OnBind: nil,
+	})
+	if !errors.Is(err, env.ErrInvalidValue) {
+		t.Fatalf("Apply error = %v, want ErrInvalidValue", err)
+	}
+
+	for _, want := range []string{"APP_PORT", "APP_ENABLED", "APP_TIMEOUT"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Apply error = %q, want mention of %s", err, want)
+		}
 	}
 }
