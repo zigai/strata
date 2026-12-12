@@ -66,9 +66,10 @@ type schemaStandIn struct {
 // that declares it, which holds its doc comment and schema hooks, and the
 // field itself, whose type decides whether null is allowed.
 type schemaSourceField struct {
-	owner reflect.Type
-	field reflect.StructField
-	key   string
+	owner     reflect.Type
+	field     reflect.StructField
+	fieldType reflect.Type
+	key       string
 }
 
 func newSchemaBuilder(comments map[string]string) *schemaBuilder {
@@ -108,6 +109,10 @@ func (b *schemaBuilder) root(typ reflect.Type) *jsonschema.Schema {
 
 	if !layout.IsNestedStructType(base) || ownSchema(base) != nil {
 		schema := b.reflector.ReflectFromType(typ)
+		if ownSchema(base) == nil {
+			schema = allowPointerNulls(schema, base)
+		}
+
 		schema.Version = jsonschema.Version
 		schema.ID = jsonschema.ID("https://" + base.PkgPath()).Add(layout.ToSnakeCase(base.Name()))
 
@@ -282,7 +287,7 @@ func isSignedInt(kind reflect.Kind) bool {
 }
 
 func (b *schemaBuilder) structSchema(typ reflect.Type) *jsonschema.Schema {
-	standIn, fields, restKey := schemaStandInType(typ)
+	standIn, fields, restKey, restElemType := schemaStandInType(typ)
 	b.standIns[standIn] = schemaStandIn{source: typ, fields: fields}
 
 	schema := b.reflector.ReflectFromType(standIn)
@@ -303,25 +308,23 @@ func (b *schemaBuilder) structSchema(typ reflect.Type) *jsonschema.Schema {
 			property.Description = documenter.GetFieldDocString(source.field.Name)
 		}
 
-		// A nil pointer is written as null, and null resets a field when loaded.
-		if source.field.Type.Kind() == reflect.Pointer {
-			description := property.Description
-			property.Description = ""
-			schema.Properties.Set(
-				source.key,
-				&jsonschema.Schema{
-					AnyOf:       []*jsonschema.Schema{property, {Type: "null"}},
-					Description: description,
-				},
-			)
+		// A nil pointer is written as null, and null resets a field or container
+		// element when loaded.
+		if source.field.Type.Kind() == reflect.Pointer &&
+			source.fieldType.Kind() != reflect.Pointer {
+			property = nullableSchema(allowPointerNulls(property, source.fieldType))
+		} else {
+			property = allowPointerNulls(property, source.fieldType)
 		}
+
+		schema.Properties.Set(source.key, property)
 	}
 
 	// An inline map accepts every key no field claims, with its value type.
 	if restKey != "" {
 		rest, _ := schema.Properties.Get(restKey)
 		schema.Properties.Delete(restKey)
-		schema.AdditionalProperties = rest
+		schema.AdditionalProperties = allowPointerNulls(rest, restElemType)
 	}
 
 	if extender, ok := reflect.TypeAssert[schemaExtender](reflect.New(typ)); ok {
@@ -329,6 +332,58 @@ func (b *schemaBuilder) structSchema(typ reflect.Type) *jsonschema.Schema {
 	}
 
 	return schema
+}
+
+func nullableSchema(schema *jsonschema.Schema) *jsonschema.Schema {
+	description := schema.Description
+	schema.Description = ""
+
+	return &jsonschema.Schema{
+		AnyOf:       []*jsonschema.Schema{schema, {Type: "null"}},
+		Description: description,
+	}
+}
+
+func allowPointerNulls(schema *jsonschema.Schema, typ reflect.Type) *jsonschema.Schema {
+	if schema == nil || typ == nil {
+		return schema
+	}
+
+	if typ.Kind() == reflect.Pointer {
+		for typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+
+		return nullableSchema(allowPointerNulls(schema, typ))
+	}
+
+	if ownSchema(typ) != nil {
+		return schema
+	}
+
+	//nolint:exhaustive // only containers hold element schemas that can be pointers
+	switch typ.Kind() {
+	case reflect.Slice, reflect.Array:
+		if schema.Items != nil {
+			schema.Items = allowPointerNulls(schema.Items, typ.Elem())
+		}
+	case reflect.Map:
+		allowMapPointerNulls(schema, typ.Elem())
+	}
+
+	return schema
+}
+
+func allowMapPointerNulls(schema *jsonschema.Schema, elemType reflect.Type) {
+	if schema.AdditionalProperties != nil &&
+		schema.AdditionalProperties != jsonschema.TrueSchema &&
+		schema.AdditionalProperties != jsonschema.FalseSchema {
+		schema.AdditionalProperties = allowPointerNulls(schema.AdditionalProperties, elemType)
+	}
+
+	for pattern, sub := range schema.PatternProperties {
+		schema.PatternProperties[pattern] = allowPointerNulls(sub, elemType)
+	}
 }
 
 func (b *schemaBuilder) definitionName(typ reflect.Type) string {
@@ -376,7 +431,7 @@ func (b *schemaBuilder) typeComment(typ reflect.Type) string {
 // property alias replaces a field's type with its sample's. An inline map gets
 // one more field, whose generated key is returned so its schema can become
 // additionalProperties.
-func schemaStandInType(typ reflect.Type) (reflect.Type, []schemaSourceField, string) {
+func schemaStandInType(typ reflect.Type) (reflect.Type, []schemaSourceField, string, reflect.Type) {
 	structLayout := layout.Of(typ)
 
 	fields := make([]reflect.StructField, 0, len(structLayout.Fields)+1)
@@ -401,12 +456,17 @@ func schemaStandInType(typ reflect.Type) (reflect.Type, []schemaSourceField, str
 		})
 		sources = append(
 			sources,
-			schemaSourceField{owner: field.Owner, field: field.Member.Field, key: field.Key},
+			schemaSourceField{
+				owner:     field.Owner,
+				field:     field.Member.Field,
+				fieldType: fieldType,
+				key:       field.Key,
+			},
 		)
 	}
 
 	if structLayout.Rest == nil {
-		return reflect.StructOf(fields), sources, ""
+		return reflect.StructOf(fields), sources, "", nil
 	}
 
 	restKey := "*"
@@ -414,23 +474,31 @@ func schemaStandInType(typ reflect.Type) (reflect.Type, []schemaSourceField, str
 		restKey += "*"
 	}
 
+	restElemType := structLayout.Rest.Member.Field.Type.Elem()
+
 	fields = append(fields, reflect.StructField{
 		Name:      "F" + strconv.Itoa(len(fields)),
 		PkgPath:   "",
-		Type:      structLayout.Rest.Member.Field.Type.Elem(),
+		Type:      restElemType,
 		Tag:       reflect.StructTag(`json:` + strconv.Quote(restKey)),
 		Offset:    0,
 		Index:     nil,
 		Anonymous: false,
 	})
 
-	return reflect.StructOf(fields), sources, restKey
+	return reflect.StructOf(fields), sources, restKey, restElemType
 }
 
 func schemaFieldTag(field reflect.StructField, key string) reflect.StructTag {
 	var tag strings.Builder
 
-	tag.WriteString(`json:` + strconv.Quote(key))
+	jsonTag := key
+	if _, options, ok := strings.Cut(field.Tag.Get("json"), ","); ok &&
+		slices.Contains(strings.Split(options, ","), "string") {
+		jsonTag += ",string"
+	}
+
+	tag.WriteString(`json:` + strconv.Quote(jsonTag))
 
 	for _, name := range schemaFieldTags {
 		if value, ok := field.Tag.Lookup(name); ok {

@@ -853,3 +853,75 @@ func TestSchemaKeepsDefinitionsOfSelfDescribedTypes(t *testing.T) {
 		t.Fatalf("element definitions = %v, want string and integer: %s", types, data)
 	}
 }
+
+func TestSchemaAllowsNullInPointerContainersAndInlineMaps(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		M      map[string]*int `json:"m"`
+		L      []*int          `json:"l"`
+		A      [2]*int         `json:"a"`
+		Extras map[string]*int `strata:",inline"`
+	}
+
+	data, err := strata.Schema[config]()
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("Unmarshal schema: %v", err)
+	}
+
+	props, _ := doc["properties"].(map[string]any)
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{"m", props["m"]},
+		{"l", props["l"]},
+		{"a", props["a"]},
+		{"additionalProperties", doc["additionalProperties"]},
+	} {
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !strings.Contains(string(raw), `"null"`) {
+			t.Errorf("%s schema = %s, want null variant", tc.name, raw)
+		}
+	}
+}
+
+func TestSchemaPreservesJSONStringOption(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Port int  `json:"port,string"`
+		Flag bool `json:"flag,omitempty,string"`
+	}
+
+	data, err := strata.Schema[config]()
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+
+	var doc struct {
+		Properties map[string]struct {
+			Type string `json:"type"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("Unmarshal schema: %v", err)
+	}
+
+	if doc.Properties["port"].Type != "string" {
+		t.Errorf("port type = %q, want string", doc.Properties["port"].Type)
+	}
+
+	if doc.Properties["flag"].Type != "string" {
+		t.Errorf("flag type = %q, want string", doc.Properties["flag"].Type)
+	}
+}
