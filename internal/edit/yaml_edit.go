@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -66,13 +67,9 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 		return nil, keypath.ErrEmpty
 	}
 
-	if err := ensureSingleYAMLDocument(data); err != nil {
+	doc, err := parseSingleYAMLDocument(data)
+	if err != nil {
 		return nil, err
-	}
-
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse yaml ast: %w", err)
 	}
 
 	newValNode, err := yamlValueNode(value)
@@ -101,15 +98,22 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 		return nil, err
 	}
 
-	encoded, err := encodeYAMLDocument(&doc, indent)
+	hasStart, hasEnd := documentMarkers(data)
+
+	head, foot := detachDocumentComments(&doc, data, hasStart, hasEnd)
+
+	encoded, checked, err := encodeYAMLDocument(&doc, indent)
 	if err != nil {
 		return nil, err
 	}
 
-	return withLineEndings(restoreSequenceIndent(encoded, &doc, offsets), data), nil
+	encoded = restoreSequenceIndent(encoded, &doc, checked, offsets)
+	encoded = wrapDocumentMarkers(encoded, head, foot, hasStart, hasEnd)
+
+	return withLineEndings(encoded, data), nil
 }
 
-func encodeYAMLDocument(doc *yaml.Node, indent int) ([]byte, error) {
+func encodeYAMLDocument(doc *yaml.Node, indent int) ([]byte, *yaml.Node, error) {
 	detachMergeTags([]*yaml.Node{doc})
 	settleScalarStyles(doc, indent)
 
@@ -119,15 +123,15 @@ func encodeYAMLDocument(doc *yaml.Node, indent int) ([]byte, error) {
 	enc.SetIndent(indent)
 
 	if err := enc.Encode(doc); err != nil {
-		return nil, fmt.Errorf("encode updated yaml: %w", err)
+		return nil, nil, fmt.Errorf("encode updated yaml: %w", err)
 	}
 
 	var checked yaml.Node
 	if err := yaml.Unmarshal(buf.Bytes(), &checked); err != nil {
-		return nil, fmt.Errorf("%w: updated yaml: %w", codec.ErrMalformed, err)
+		return nil, nil, fmt.Errorf("%w: updated yaml: %w", codec.ErrMalformed, err)
 	}
 
-	return buf.Bytes(), nil
+	return buf.Bytes(), &checked, nil
 }
 
 func isYAMLNull(node *yaml.Node) bool {
@@ -145,7 +149,7 @@ func updateEmptyYAML(
 		return nil, err
 	}
 
-	encoded, err := encodeYAMLDocument(
+	encoded, _, err := encodeYAMLDocument(
 		&yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{mapping}},
 		defaultYAMLIndent,
 	)
@@ -173,29 +177,121 @@ func updateEmptyYAML(
 
 	hasStart, hasEnd := documentMarkers(data)
 
-	// The encoder writes neither marker, and a foot comment belongs after "...".
+	head, foot := detachDocumentComments(doc, data, hasStart, hasEnd)
+
+	encoded, _, err = encodeYAMLDocument(doc, defaultYAMLIndent)
+	if err != nil {
+		return nil, err
+	}
+
+	encoded = wrapDocumentMarkers(encoded, head, foot, hasStart, hasEnd)
+
+	return withLineEndings(encoded, data), nil
+}
+
+// The encoder writes neither marker; comments before "---" stay before it and
+// a foot comment belongs after "...".
+func detachDocumentComments(
+	doc *yaml.Node,
+	data []byte,
+	hasStart bool,
+	hasEnd bool,
+) (string, string) {
+	head := ""
+	if hasStart {
+		head = leadingCommentsBeforeStart(data)
+		if head != "" {
+			stripLeadingHeadComment(doc, head)
+		}
+	}
+
 	foot := doc.FootComment
 	if hasEnd {
 		doc.FootComment = ""
 	}
 
-	encoded, err = encodeYAMLDocument(doc, defaultYAMLIndent)
-	if err != nil {
-		return nil, err
+	return head, foot
+}
+
+func leadingCommentsBeforeStart(data []byte) string {
+	var kept []string
+
+	for line := range bytes.SplitAfterSeq(data, []byte("\n")) {
+		if isMarkerLine(line, "---") {
+			break
+		}
+
+		trimmed := strings.TrimSpace(string(line))
+		if strings.HasPrefix(trimmed, "#") {
+			kept = append(kept, trimmed)
+		}
 	}
 
+	return strings.Join(kept, "\n")
+}
+
+func stripLeadingHeadComment(doc *yaml.Node, leading string) {
+	for _, node := range leadingHeadNodes(doc) {
+		if node.HeadComment == "" {
+			continue
+		}
+
+		if node.HeadComment == leading {
+			node.HeadComment = ""
+			return
+		}
+
+		if rest, ok := strings.CutPrefix(node.HeadComment, leading+"\n"); ok {
+			node.HeadComment = rest
+			return
+		}
+	}
+}
+
+func leadingHeadNodes(doc *yaml.Node) []*yaml.Node {
+	nodes := []*yaml.Node{doc}
+	if len(doc.Content) == 0 {
+		return nodes
+	}
+
+	root := doc.Content[0]
+	nodes = append(nodes, root)
+
+	if len(root.Content) > 0 {
+		nodes = append(nodes, root.Content[0])
+	}
+
+	return nodes
+}
+
+func wrapDocumentMarkers(
+	encoded []byte,
+	head string,
+	foot string,
+	hasStart bool,
+	hasEnd bool,
+) []byte {
 	if hasStart {
-		encoded = slices.Concat([]byte("---\n"), encoded)
+		prefix := []byte("---\n")
+		if head != "" {
+			prefix = []byte(head + "\n---\n")
+		}
+
+		encoded = slices.Concat(prefix, encoded)
 	}
 
 	if hasEnd {
+		if len(encoded) > 0 && encoded[len(encoded)-1] != '\n' {
+			encoded = append(encoded, '\n')
+		}
+
 		encoded = append(encoded, "...\n"...)
 		if foot != "" {
 			encoded = append(encoded, foot+"\n"...)
 		}
 	}
 
-	return withLineEndings(encoded, data), nil
+	return encoded
 }
 
 func documentMarkers(data []byte) (bool, bool) {
@@ -375,13 +471,21 @@ func withLineEndings(encoded []byte, source []byte) []byte {
 	return bytes.ReplaceAll(encoded, []byte("\n"), []byte("\r\n"))
 }
 
-func restoreSequenceIndent(encoded []byte, doc *yaml.Node, offsets sequenceOffsets) []byte {
+func restoreSequenceIndent(
+	encoded []byte,
+	doc *yaml.Node,
+	out *yaml.Node,
+	offsets sequenceOffsets,
+) []byte {
+	if len(offsets.underKeys) == 0 && len(offsets.inItems) == 0 {
+		return encoded
+	}
+
 	// The encoder indents every block sequence under a key by the mapping step,
 	// and one on an item's dash line by a single space. Each one moves back to
 	// its offset in the source, and a new one under a key to the offset most of
 	// the source uses.
-	var out yaml.Node
-	if yaml.Unmarshal(encoded, &out) != nil {
+	if out == nil {
 		return encoded
 	}
 
@@ -400,10 +504,18 @@ func restoreSequenceIndent(encoded []byte, doc *yaml.Node, offsets sequenceOffse
 		shifts:      make([]int, len(lines)+1),
 		inserts:     make(map[int][]lineInsert),
 	}
-	layout.walk(doc, &out, len(layout.lines))
+	layout.walk(doc, out, len(layout.lines))
 
 	restored, ok := layout.apply()
-	if !ok || !sameYAML(restored, encoded) {
+	if !ok {
+		return encoded
+	}
+
+	if bytes.Equal(restored, encoded) {
+		return encoded
+	}
+
+	if !sameYAML(restored, encoded) {
 		return encoded
 	}
 
@@ -668,23 +780,28 @@ func collectMappingColumns(nodes []*yaml.Node, parentCol int, counts map[int]int
 }
 
 func ensureSingleYAMLDocument(data []byte) error {
+	_, err := parseSingleYAMLDocument(data)
+	return err
+}
+
+func parseSingleYAMLDocument(data []byte) (yaml.Node, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 
 	var doc yaml.Node
 	if err := decoder.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil
+			return yaml.Node{}, nil
 		}
 
-		return fmt.Errorf("parse yaml ast: %w", err)
+		return yaml.Node{}, fmt.Errorf("parse yaml ast: %w", err)
 	}
 
 	var extra yaml.Node
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return codec.ErrMultipleDocuments
+		return yaml.Node{}, codec.ErrMultipleDocuments
 	}
 
-	return nil
+	return doc, nil
 }
 
 func updateMappingNode(mapping *yaml.Node, parts []string, newVal *yaml.Node) error {
@@ -754,18 +871,33 @@ func updateExistingEntry(
 		return updateMappingNode(vNode, parts[1:], newVal)
 	}
 
-	// NB: the alias target's entries are copied into a new mapping; the
-	// aliased mapping keeps its fields.
-	if vNode.Kind == yaml.AliasNode && vNode.Alias != nil && vNode.Alias.Kind == yaml.MappingNode {
-		newMap := copyAliasedMapping(vNode.Alias)
-		newMap.HeadComment = vNode.HeadComment
-		newMap.LineComment = ""
-		newMap.FootComment = vNode.FootComment
-		keyNode := mapping.Content[matchIdx]
-		keyNode.LineComment = strings.TrimSpace(keyNode.LineComment + "\n" + vNode.LineComment)
-		mapping.Content[matchIdx+1] = newMap
+	// NB: an aliased mapping's entries are copied into a new mapping and an
+	// aliased null becomes a fresh mapping, leaving the anchor target untouched.
+	if vNode.Kind == yaml.AliasNode && vNode.Alias != nil {
+		target := vNode.Alias
+		for target.Kind == yaml.AliasNode && target.Alias != nil {
+			target = target.Alias
+		}
 
-		return updateMappingNode(newMap, parts[1:], newVal)
+		var newMap *yaml.Node
+
+		switch {
+		case target.Kind == yaml.MappingNode:
+			newMap = copyAliasedMapping(target)
+		case isYAMLNull(target):
+			newMap = &yaml.Node{Kind: yaml.MappingNode}
+		}
+
+		if newMap != nil {
+			newMap.HeadComment = vNode.HeadComment
+			newMap.LineComment = ""
+			newMap.FootComment = vNode.FootComment
+			keyNode := mapping.Content[matchIdx]
+			keyNode.LineComment = strings.TrimSpace(keyNode.LineComment + "\n" + vNode.LineComment)
+			mapping.Content[matchIdx+1] = newMap
+
+			return updateMappingNode(newMap, parts[1:], newVal)
+		}
 	}
 
 	if vNode.Kind != yaml.ScalarNode || vNode.ShortTag() != "!!null" {
@@ -898,8 +1030,8 @@ func cloneYAMLNode(node *yaml.Node) *yaml.Node {
 // so strings never pass through the encoder text. settleScalarStyles picks
 // a style that preserves the value.
 func yamlValueNode(value any) (*yaml.Node, error) {
-	if s, ok := value.(string); ok {
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s}, nil
+	if node := scalarYAMLNode(value); node != nil {
+		return node, nil
 	}
 
 	valBytes, err := codec.NewYAML().Encode(value)
@@ -922,6 +1054,89 @@ func yamlValueNode(value any) (*yaml.Node, error) {
 	}
 
 	return newValDoc.Content[0], nil
+}
+
+func scalarYAMLNode(value any) *yaml.Node {
+	switch v := value.(type) {
+	case string:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v}
+	case bool:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(v)}
+	case int:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(v)}
+	case int64:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.FormatInt(v, 10)}
+	case int32:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatInt(int64(v), 10),
+		}
+	case int16:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatInt(int64(v), 10),
+		}
+	case int8:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatInt(int64(v), 10),
+		}
+	default:
+		return unsignedOrFloatYAMLNode(value)
+	}
+}
+
+func unsignedOrFloatYAMLNode(value any) *yaml.Node {
+	switch v := value.(type) {
+	case uint:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatUint(uint64(v), 10),
+		}
+	case uint64:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.FormatUint(v, 10)}
+	case uint32:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatUint(uint64(v), 10),
+		}
+	case uint16:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatUint(uint64(v), 10),
+		}
+	case uint8:
+		return &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!int",
+			Value: strconv.FormatUint(uint64(v), 10),
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return &yaml.Node{
+				Kind:  yaml.ScalarNode,
+				Tag:   "!!float",
+				Value: strconv.FormatFloat(v, 'g', -1, 64),
+			}
+		}
+	case float32:
+		f := float64(v)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return &yaml.Node{
+				Kind:  yaml.ScalarNode,
+				Tag:   "!!float",
+				Value: strconv.FormatFloat(f, 'g', -1, 32),
+			}
+		}
+	}
+
+	return nil
 }
 
 // yaml.v3 changes empty nulls in flow collections or keys into empty strings.

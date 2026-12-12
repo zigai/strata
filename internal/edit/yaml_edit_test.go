@@ -430,3 +430,47 @@ func TestUpdateYAMLOfANullRootThatTextCannotKeep(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateYAMLKeepsDocumentMarkers(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"---\na: 1\n...\n", "---\na: 2\n...\n"},
+		{"# header\n---\na: 1\n...\n# footer\n", "# header\n---\na: 2\n...\n# footer\n"},
+		{"---\r\na: 1\r\n...\r\n", "---\r\na: 2\r\n...\r\n"},
+	} {
+		got, err := edit.UpdateYAML([]byte(tc.in), []string{"a"}, 2)
+		if err != nil {
+			t.Fatalf("UpdateYAML(%q): %v", tc.in, err)
+		}
+
+		if string(got) != tc.want {
+			t.Errorf("UpdateYAML(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestUpdateYAMLThroughAliasOfNull(t *testing.T) {
+	t.Parallel()
+
+	out, err := edit.UpdateYAML([]byte("A: &x\nb: *x\n"), []string{"b", "A"}, 1)
+	if err != nil {
+		t.Fatalf("UpdateYAML: %v", err)
+	}
+
+	var got map[string]any
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if got["A"] != nil {
+		t.Fatalf("A = %#v, want nil", got["A"])
+	}
+
+	if inner, _ := got["b"].(map[string]any); inner["A"] != 1 {
+		t.Fatalf("b = %#v, want mapping with A: 1", got["b"])
+	}
+}
