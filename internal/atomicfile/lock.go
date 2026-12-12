@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Lock is an exclusive advisory lock held by one writer of a target file.
@@ -36,6 +37,8 @@ func Acquire(targetPath string) (*Lock, error) {
 		_ = file.Close()
 		return nil, fmt.Errorf("lock %s: %w", lockPath, err)
 	}
+
+	sweepStaleTempFiles(targetPath)
 
 	return &Lock{file: file}, nil
 }
@@ -94,4 +97,26 @@ func Resolve(targetPath string) (string, error) {
 	}
 
 	return Resolve(link)
+}
+
+func tempFilePrefix(targetPath string) string {
+	return "." + filepath.Base(targetPath) + ".tmp."
+}
+
+func sweepStaleTempFiles(targetPath string) {
+	dir := filepath.Dir(targetPath)
+	prefix := tempFilePrefix(targetPath)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
+	}
 }

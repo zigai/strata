@@ -22,12 +22,6 @@ func Create(targetPath string, data []byte, perm os.FileMode) error {
 func writeTempFile(tmpFile *os.File, data []byte, perm os.FileMode) error {
 	tmpPath := tmpFile.Name()
 
-	// NB: os.CreateTemp always creates 0o600; perm must be applied explicitly.
-	if chmodErr := tmpFile.Chmod(perm); chmodErr != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("set permissions %#o on temporary file %s: %w", perm, tmpPath, chmodErr)
-	}
-
 	if _, writeErr := tmpFile.Write(data); writeErr != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write temporary file %s: %w", tmpPath, writeErr)
@@ -36,6 +30,12 @@ func writeTempFile(tmpFile *os.File, data []byte, perm os.FileMode) error {
 	if syncErr := tmpFile.Sync(); syncErr != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("sync temporary file %s: %w", tmpPath, syncErr)
+	}
+
+	// NB: os.CreateTemp always creates 0o600; perm must be applied explicitly.
+	if chmodErr := tmpFile.Chmod(perm); chmodErr != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("set permissions %#o on temporary file %s: %w", perm, tmpPath, chmodErr)
 	}
 
 	if closeErr := tmpFile.Close(); closeErr != nil {
@@ -63,7 +63,7 @@ func writeFileAtomic(targetPath string, data []byte, perm os.FileMode, overwrite
 		return fmt.Errorf("create directory %s: %w", dir, err)
 	}
 
-	tmpFile, err := os.CreateTemp(dir, fmt.Sprintf(".%s.tmp.*", filepath.Base(targetPath)))
+	tmpFile, err := os.CreateTemp(dir, tempFilePrefix(targetPath)+"*")
 	if err != nil {
 		return fmt.Errorf("create temporary file in %s: %w", dir, err)
 	}

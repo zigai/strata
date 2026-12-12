@@ -42,3 +42,38 @@ func TestWriteFileAtomic(t *testing.T) {
 		t.Fatalf("overwritten file content = %q, want %q", string(read2), string(data2))
 	}
 }
+
+func TestAcquireSweepsStaleTempFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "config.toml")
+	stale := filepath.Join(dir, ".config.toml.tmp.123456")
+	otherTemp := filepath.Join(dir, ".other.toml.tmp.123456")
+	sibling := filepath.Join(dir, "keep.txt")
+
+	for _, path := range []string{stale, otherTemp, sibling} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("WriteFile %s: %v", path, err)
+		}
+	}
+
+	lock, err := atomicfile.Acquire(target)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+
+	if err := lock.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale temp file %s still exists (err = %v)", stale, err)
+	}
+
+	for _, kept := range []string{otherTemp, sibling} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("unrelated file %s was removed: %v", kept, err)
+		}
+	}
+}
