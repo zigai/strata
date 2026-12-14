@@ -17,8 +17,6 @@ formatters:
     goimports:
       local-prefixes:
         - github.com/zigai/strata
-  exclusions:
-    paths:
 
 linters:
   default: standard
