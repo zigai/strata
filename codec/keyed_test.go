@@ -233,6 +233,8 @@ func TestEncodersKeepRecursiveTypes(t *testing.T) {
 		{name: "yaml", codec: codec.NewYAML()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			encoded, err := tc.codec.Encode(value)
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
@@ -334,6 +336,8 @@ func TestRecursiveEncodersHonorCustomIsZero(t *testing.T) {
 		{name: "yaml", codec: codec.NewYAML()},
 	} {
 		t.Run(encoder.name, func(t *testing.T) {
+			t.Parallel()
+
 			for _, test := range []struct {
 				name  string
 				value any
@@ -378,6 +382,8 @@ func TestRecursiveEncodersHonorCustomIsZero(t *testing.T) {
 				},
 			} {
 				t.Run(test.name, func(t *testing.T) {
+					t.Parallel()
+
 					data, err := encoder.codec.Encode(test.value)
 					if err != nil {
 						t.Fatalf("Encode: %v", err)
@@ -452,6 +458,8 @@ func TestYAMLEncoderRetainsInterfaceValues(t *testing.T) {
 		{name: "nil pointer", value: (*int)(nil), want: map[string]any{"value": nil}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
 			value := struct {
 				Value any `yaml:",omitempty"`
 			}{Value: test.value}
@@ -538,6 +546,8 @@ func TestEncodersRejectCyclicRecursiveValues(t *testing.T) {
 		{name: "yaml", codec: codec.NewYAML()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			data, err := tc.codec.Encode(value)
 			if err == nil || data != nil {
 				t.Fatalf("Encode = %q, %v; want no document and a cycle error", data, err)
@@ -698,6 +708,8 @@ func TestYAMLIgnoresCompoundKeysInUnknownSubtrees(t *testing.T) {
 		"http_port: 80\nignored: &ignored {? [x, y]: value}\nother: *ignored\n",
 	} {
 		t.Run(document, func(t *testing.T) {
+			t.Parallel()
+
 			var mirrored struct{ HTTPPort int }
 			if err := codec.NewYAML().Decode([]byte(document), &mirrored); err != nil {
 				t.Fatalf("Decode mirrored struct: %v", err)
@@ -749,6 +761,8 @@ func TestYAMLPassesCompoundKeysToCustomDecoders(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
 			if err := codec.NewYAML().Decode([]byte(test.document), test.target); err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
@@ -777,6 +791,8 @@ func TestYAMLRejectsCompoundMergeKeysWithoutPanic(t *testing.T) {
 		"database: {<<: {dbHost: example}, ? [x]: value}\n",
 	} {
 		t.Run(data, func(t *testing.T) {
+			t.Parallel()
+
 			var got mergeConfig
 			if err := codec.NewYAML().
 				Decode([]byte(data), &got); !errors.Is(

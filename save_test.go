@@ -143,6 +143,8 @@ func TestSaveReloadsRecursiveConfigurationKeys(t *testing.T) {
 
 	for _, format := range []string{jsonFormat, yamlFormat, tomlFormat} {
 		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+
 			path := filepath.Join(t.TempDir(), "config."+format)
 			if err := strata.Save(path, want); err != nil {
 				t.Fatalf("Save: %v", err)
