@@ -62,16 +62,27 @@ func IsNestedStructType(typ reflect.Type) bool {
 }
 
 func FieldKey(f reflect.StructField) string {
-	for _, tagName := range candidateTags {
-		tag := f.Tag.Get(tagName)
-		if tag != "" {
-			name, _, _ := strings.Cut(tag, ",")
+	excluded := false
 
-			name = strings.TrimSpace(name)
-			if name != "" {
+	for _, tagName := range candidateTags {
+		name, _, _ := strings.Cut(f.Tag.Get(tagName), ",")
+
+		switch name = strings.TrimSpace(name); name {
+		case "":
+		case "-":
+			// A format tag excludes only its format when a later tag names the field.
+			if tagName == "strata" {
 				return name
 			}
+
+			excluded = true
+		default:
+			return name
 		}
+	}
+
+	if excluded {
+		return "-"
 	}
 
 	return ToSnakeCase(f.Name)

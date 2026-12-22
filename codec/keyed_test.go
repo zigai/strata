@@ -655,6 +655,71 @@ func TestFormatTagDashExcludesFieldFromThatFormat(t *testing.T) {
 	}
 }
 
+type singleFormatExcludedConfig struct {
+	OnlyYAML string `toml:"-" yaml:"only_yaml"`
+	OnlyJSON string `         yaml:"-"         json:"only_json"`
+}
+
+func TestFormatTagDashKeepsFieldNamedByAnotherFormat(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		codec    codec.Codec
+		document string
+		want     singleFormatExcludedConfig
+		omitted  string
+	}{
+		{
+			name:     "toml",
+			codec:    codec.NewTOML(),
+			document: "only_yaml = \"new\"\nonly_json = \"new\"\n",
+			want:     singleFormatExcludedConfig{OnlyYAML: "keep", OnlyJSON: "new"},
+			omitted:  "only_yaml",
+		},
+		{
+			name:     "yaml",
+			codec:    codec.NewYAML(),
+			document: "only_yaml: new\nonly_json: new\n",
+			want:     singleFormatExcludedConfig{OnlyYAML: "new", OnlyJSON: "keep"},
+			omitted:  "only_json",
+		},
+		{
+			name:     "json",
+			codec:    codec.NewJSON(),
+			document: `{"only_yaml": "new", "only_json": "new"}`,
+			want:     singleFormatExcludedConfig{OnlyYAML: "new", OnlyJSON: "new"},
+			omitted:  "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			target := singleFormatExcludedConfig{OnlyYAML: "keep", OnlyJSON: "keep"}
+			if err := tt.codec.Decode([]byte(tt.document), &target); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+
+			if target != tt.want {
+				t.Fatalf("decoded %+v, want %+v", target, tt.want)
+			}
+
+			encoded, err := tt.codec.Encode(target)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+
+			for _, key := range []string{"only_yaml", "only_json"} {
+				if got := strings.Contains(string(encoded), key); got == (key == tt.omitted) {
+					t.Errorf("encoded %s holds %q = %t:\n%s", tt.name, key, got, encoded)
+				}
+			}
+		})
+	}
+}
+
 type textDecodedStruct struct {
 	Address string
 }
