@@ -68,7 +68,7 @@ func UnsetAll[T any](targetPath string, keys []string, opts ...Option) error {
 		if !tree.known(key) {
 			return &unknownSetKeyError{path: targetPath, unknown: UnknownKey{
 				Origin: Origin{
-					Key:      keypath.Format(key),
+					Key:      keypath.Format(tree.redactKey(key)),
 					Source:   "",
 					Path:     "",
 					Line:     0,

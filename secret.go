@@ -65,7 +65,12 @@ func redactDecodeError(err error, keys *keyTree) error {
 		parts[index] = failure.Error()
 
 		if secretFailure(keys, failure.Key) {
-			redacted := codec.KeyError{Key: failure.Key, Line: failure.Line, Err: errRedactedValue}
+			name := failure.Key
+			if key, parseErr := keypath.Parse(name); parseErr == nil {
+				name = keypath.Format(keys.redactKey(key))
+			}
+
+			redacted := codec.KeyError{Key: name, Line: failure.Line, Err: errRedactedValue}
 			parts[index] = redacted.Error()
 		}
 	}
@@ -84,7 +89,10 @@ func secretFailure(keys *keyTree, dotted string) bool {
 		return keys.secret("")
 	}
 
-	return keys.secret(key)
+	// A case:ignore field is named as the document spells it.
+	resolved, known, _ := keys.resolveForFormat(key, "json")
+
+	return keys.secret(key) || known && keys.secret(resolved)
 }
 
 // keyErrors lists the key failures in err and reports whether they are all of

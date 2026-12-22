@@ -1100,3 +1100,192 @@ func TestMetadataHistoryTracksAndRedactsOverrides(t *testing.T) {
 		t.Errorf("nilMeta.History = %+v, want nil", got)
 	}
 }
+
+func TestJSONCaseIgnoreRecordsOriginAndPassesStrict(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		DBHost string `json:"db_host,case:ignore"`
+	}
+
+	path := writeFile(t, "config.json", `{"DB_HOST": "prod.example"}`)
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithPath(path),
+		strata.WithFormats("json"),
+		strata.WithStrict(),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithMetadata with WithStrict: %v", err)
+	}
+
+	if cfg.DBHost != "prod.example" {
+		t.Fatalf("DBHost = %q, want prod.example", cfg.DBHost)
+	}
+
+	origin, ok := meta.Where("db_host")
+	if !ok || origin.Source != strata.SourceFile || origin.RawValue != "prod.example" {
+		t.Fatalf("Where(db_host) = %+v, %t; want file origin with prod.example", origin, ok)
+	}
+
+	if unknown := meta.UnknownKeys(); len(unknown) != 0 {
+		t.Fatalf("UnknownKeys = %+v, want none", unknown)
+	}
+}
+
+func TestFormatExcludedFieldDoesNotRecordOrigin(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Port int `toml:"port" json:"-"`
+	}
+
+	path := writeFile(t, "config.json", `{"port": 9999}`)
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithDefaults(config{Port: 8080}),
+		strata.WithPath(path),
+		strata.WithFormats("json"),
+		strata.WithStrict(),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithMetadata: %v", err)
+	}
+
+	if cfg.Port != 8080 {
+		t.Fatalf("Port = %d, want default 8080", cfg.Port)
+	}
+
+	origin, ok := meta.Where("port")
+	if !ok || origin.Source != strata.SourceDefault || origin.RawValue != "8080" {
+		t.Fatalf("Where(port) = %+v, %t; want default 8080", origin, ok)
+	}
+}
+
+func TestSingleFormatExclusionLoadsFromOtherFormats(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		OnlyYAML string `toml:"-" yaml:"only_yaml"`
+		OnlyJSON string `         yaml:"-"         json:"only_json"`
+	}
+
+	for _, test := range []struct {
+		name     string
+		file     string
+		document string
+		key      string
+		want     config
+		source   strata.SourceKind
+	}{
+		{
+			name:     "yaml key from yaml",
+			file:     "config.yaml",
+			document: "only_yaml: file\n",
+			key:      "only_yaml",
+			want:     config{OnlyYAML: "file", OnlyJSON: "default"},
+			source:   strata.SourceFile,
+		},
+		{
+			name:     "yaml key ignored in toml",
+			file:     "config.toml",
+			document: "only_yaml = \"file\"\n",
+			key:      "only_yaml",
+			want:     config{OnlyYAML: "default", OnlyJSON: "default"},
+			source:   strata.SourceDefault,
+		},
+		{
+			name:     "json key from json",
+			file:     "config.json",
+			document: `{"only_json": "file"}`,
+			key:      "only_json",
+			want:     config{OnlyYAML: "default", OnlyJSON: "file"},
+			source:   strata.SourceFile,
+		},
+		{
+			name:     "json key ignored in yaml",
+			file:     "config.yaml",
+			document: "only_json: file\n",
+			key:      "only_json",
+			want:     config{OnlyYAML: "default", OnlyJSON: "default"},
+			source:   strata.SourceDefault,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := writeFile(t, test.file, test.document)
+
+			got, meta, err := strata.LoadWithMetadata[config](
+				strata.WithDefaults(config{OnlyYAML: "default", OnlyJSON: "default"}),
+				strata.WithPath(path),
+				strata.WithFormats(filepath.Ext(test.file)),
+				strata.WithStrict(),
+			)
+			if err != nil {
+				t.Fatalf("LoadWithMetadata: %v", err)
+			}
+
+			if got != test.want {
+				t.Fatalf("loaded %+v, want %+v", got, test.want)
+			}
+
+			origin, ok := meta.Where(test.key)
+			if !ok || origin.Source != test.source {
+				t.Fatalf("Where(%s) = %+v, %t; want source %v", test.key, origin, ok, test.source)
+			}
+		})
+	}
+}
+
+func TestOriginsClearStaleNullParentWhenHigherLayerSetsChild(t *testing.T) {
+	type dbConfig struct {
+		Host string `json:"host"`
+	}
+
+	type config struct {
+		DB dbConfig `json:"db"`
+	}
+
+	xdgHome := t.TempDir()
+	userDir := filepath.Join(xdgHome, "nullparentapp")
+
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(
+		filepath.Join(userDir, "config.json"),
+		[]byte(`{"db": null}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	overridePath := writeFile(t, "override.json", `{"db": {"host": "prod"}}`)
+
+	t.Setenv("XDG_CONFIG_HOME", xdgHome)
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithAppName("nullparentapp"),
+		strata.WithPath(overridePath),
+		strata.WithFormats("json"),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithMetadata: %v", err)
+	}
+
+	if cfg.DB.Host != "prod" {
+		t.Fatalf("DB.Host = %q, want prod", cfg.DB.Host)
+	}
+
+	if origin, ok := meta.Where("db"); ok {
+		t.Errorf("Where(db) = %+v, want stale null parent removed", origin)
+	}
+
+	origin, ok := meta.Where("db.host")
+	if !ok || origin.Source != strata.SourceFile || origin.RawValue != "prod" {
+		t.Errorf("Where(db.host) = %+v, %t; want override file origin", origin, ok)
+	}
+}

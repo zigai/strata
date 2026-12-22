@@ -223,6 +223,7 @@ func walkTOMLValue(
 			Line:       lines[key],
 			RawValue:   formatTOMLRawValue(value),
 			IsMapping:  isMapping,
+			IsNull:     false,
 			IsTemplate: false,
 		},
 	)

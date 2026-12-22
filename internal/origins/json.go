@@ -103,6 +103,7 @@ func walkJSONValue(
 		Line:       line,
 		RawValue:   renderJSONValue(raw),
 		IsMapping:  isJSONObject(raw),
+		IsNull:     raw.Kind() == 'n',
 		IsTemplate: false,
 	})
 

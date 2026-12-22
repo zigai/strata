@@ -17,6 +17,11 @@ type Record struct {
 	// existing children rather than replacing them.
 	IsMapping bool
 
+	// IsNull reports that the key holds an explicit null value, which resets a
+	// nested mapping or pointer to its zero value until a higher layer populates
+	// children beneath it.
+	IsNull bool
+
 	// IsTemplate reports that the key sits under a YAML anchor the document
 	// reuses through an alias, as in a `base: &b {...}` entry that exists to be
 	// merged elsewhere. Only the YAML reader sets it.

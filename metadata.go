@@ -28,6 +28,7 @@ type Metadata struct {
 	history     map[jsontext.Pointer][]Origin
 	order       []jsontext.Pointer
 	children    map[jsontext.Pointer]map[jsontext.Pointer]struct{}
+	nulls       map[jsontext.Pointer]bool
 	secrets     map[jsontext.Pointer]secretScope
 	secretKeys  *keyTree
 	activeFiles []string
@@ -68,7 +69,8 @@ func (r *Recorder) Metadata() *Metadata {
 // in [Metadata.History]. Tokens that name declared fields are spelled as the
 // target type declares them, as [Metadata.Where] matches them; map entries keep
 // their exact spelling. An origin marked [Origin.IsSecret] marks the key
-// secret, and its raw value is stored as "[REDACTED]". An origin whose key is
+// secret, and its raw value is stored as "[REDACTED]". An entry of a map keyed
+// by [Secret] is recorded under the map's own key. An origin whose key is
 // malformed is ignored. A nil receiver is a no-op.
 func (r *Recorder) Record(origin Origin) {
 	if r == nil || r.meta == nil {
@@ -112,6 +114,7 @@ func newMetadata() *Metadata {
 		history:     nil,
 		order:       nil,
 		children:    nil,
+		nulls:       nil,
 		secrets:     nil,
 		secretKeys:  nil,
 		activeFiles: make([]string, 0),
@@ -316,12 +319,22 @@ func (m *Metadata) recordActiveFile(path string) {
 }
 
 func (m *Metadata) record(key jsontext.Pointer, origin Origin, replace bool) {
+	m.recordEntry(key, origin, replace, false)
+}
+
+func (m *Metadata) recordEntry(key jsontext.Pointer, origin Origin, replace bool, isNull bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.initMapsLocked()
 
 	key = m.secretKeys.canonical(key)
+	if prefix, ok := m.secretKeys.secretMapPrefix(key); ok {
+		// A null entry does not null the map that stands for it.
+		key, isNull = prefix, false
+		origin.IsSecret = true
+	}
+
 	origin.Key = keypath.Format(key)
 
 	if origin.IsSecret {
@@ -333,8 +346,20 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin, replace bool) {
 		origin.IsSecret = true
 	}
 
+	m.removeNullAncestorsLocked(key)
+
 	if replace {
 		m.removeDescendantsLocked(key)
+	}
+
+	if isNull {
+		if m.nulls == nil {
+			m.nulls = make(map[jsontext.Pointer]bool)
+		}
+
+		m.nulls[key] = true
+	} else {
+		delete(m.nulls, key)
 	}
 
 	if prev, exists := m.origins[key]; !exists {
@@ -356,6 +381,33 @@ func (m *Metadata) record(key jsontext.Pointer, origin Origin, replace bool) {
 	}
 
 	m.origins[key] = origin
+}
+
+func (m *Metadata) removeNullAncestorsLocked(key jsontext.Pointer) {
+	if len(m.nulls) == 0 {
+		return
+	}
+
+	removed := false
+
+	for parent := key.Parent(); parent != ""; parent = parent.Parent() {
+		if !m.nulls[parent] {
+			continue
+		}
+
+		delete(m.nulls, parent)
+		delete(m.origins, parent)
+		delete(m.history, parent)
+
+		removed = true
+	}
+
+	if removed {
+		m.order = slices.DeleteFunc(m.order, func(recorded jsontext.Pointer) bool {
+			_, exists := m.origins[recorded]
+			return !exists
+		})
+	}
 }
 
 func (m *Metadata) redactHistoryLocked(key jsontext.Pointer) {
@@ -422,6 +474,7 @@ func (m *Metadata) deleteSubtreeLocked(parent jsontext.Pointer) bool {
 		if _, exists := m.origins[child]; exists {
 			delete(m.origins, child)
 			delete(m.history, child)
+			delete(m.nulls, child)
 
 			removed = true
 		}

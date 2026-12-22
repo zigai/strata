@@ -143,7 +143,7 @@ func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 		if !keys.known(key) {
 			return &unknownSetKeyError{path: targetPath, unknown: UnknownKey{
 				Origin: Origin{
-					Key:      keypath.Format(key),
+					Key:      keypath.Format(keys.redactKey(key)),
 					Source:   "",
 					Path:     "",
 					Line:     0,
@@ -172,9 +172,15 @@ func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 	for index, change := range changes {
 		key := parsed[index]
 		secret := keys.secret(key)
+		shown := keys.redactKey(key)
 
 		fieldType, err := plan.FieldType(typ, key)
 		if err != nil {
+			// The error quotes the key.
+			if shown != key {
+				err = fmt.Errorf("%s: %w", keypath.Format(shown), &secretValueError{cause: err})
+			}
+
 			return fmt.Errorf("%s: %w", resolvedPath, err)
 		}
 
@@ -184,7 +190,7 @@ func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 				err = &secretValueError{cause: err}
 			}
 
-			return fmt.Errorf("%s: %s: %w", resolvedPath, keypath.Format(key), err)
+			return fmt.Errorf("%s: %s: %w", resolvedPath, keypath.Format(shown), err)
 		}
 
 		edits = append(edits, fileEdit{key: key, value: typed, secret: secret})

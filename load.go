@@ -179,7 +179,12 @@ func applyDefaults(target any, opts *loadOptions, meta *Metadata) error {
 		return nil
 	}
 
+	collapsed := make(map[jsontext.Pointer]bool)
 	recordDefault := func(key jsontext.Pointer, rawVal string, isSecret bool) {
+		if meta.secretKeys.repeatsSecretMap(key, collapsed) {
+			return
+		}
+
 		meta.record(key, Origin{
 			Key:      "",
 			Source:   SourceDefault,
@@ -500,6 +505,9 @@ func recordLayerOrigins(
 	keys *keyTree,
 	meta *Metadata,
 ) {
+	format := formatName(ext)
+	collapsed := make(map[jsontext.Pointer]bool)
+
 	origins.Read(data, ext, func(record origins.Record) {
 		origin := Origin{
 			Key:      keypath.Format(record.Key),
@@ -517,10 +525,19 @@ func recordLayerOrigins(
 			return
 		}
 
-		if keys.known(record.Key) {
-			origin.IsSecret = keys.secret(record.Key)
+		resolved, known, excluded := keys.resolveForFormat(record.Key, format)
+		if excluded {
+			return
+		}
 
-			meta.record(record.Key, origin, !record.IsMapping)
+		if known {
+			if keys.repeatsSecretMap(resolved, collapsed) {
+				return
+			}
+
+			origin.IsSecret = keys.secret(resolved)
+
+			meta.recordEntry(resolved, origin, !record.IsMapping, record.IsNull)
 
 			return
 		}
@@ -532,6 +549,7 @@ func recordLayerOrigins(
 		}
 
 		origin.RawValue = ""
+		origin.Key = keypath.Format(keys.redactKey(record.Key))
 		meta.recordUnknown(
 			UnknownKey{Origin: origin, Suggestion: keypath.Format(keys.suggest(record.Key))},
 		)

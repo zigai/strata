@@ -106,6 +106,7 @@ func (w *yamlWalker) value(node *yaml.Node, key jsontext.Pointer, line int, temp
 		Line:       line,
 		RawValue:   yamlRawValue(node),
 		IsMapping:  node.Kind == yaml.MappingNode,
+		IsNull:     node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null",
 		IsTemplate: template,
 	})
 

@@ -893,3 +893,266 @@ func TestSecretMapKeysAreRedactedAndOmittedFromInit(t *testing.T) {
 		t.Errorf("Init template included secret-keyed map field:\n%s", data)
 	}
 }
+
+type secretGrant struct {
+	Role string `strata:"role"`
+}
+
+type secretKeyedConfig struct {
+	Host   string                        `strata:"host"`
+	Tokens map[strata.Secret]int         `strata:"tokens"`
+	Grants map[strata.Secret]secretGrant `strata:"grants"`
+}
+
+func TestSecretMapKeysStayOutOfProvenance(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		document string
+		line     int
+	}{
+		{
+			name: "config.toml",
+			document: "[tokens]\ns3cr3t-a = 1\ns3cr3t-b = 2\n" +
+				"[grants.s3cr3t-c]\nrole = 'admin'\n[grants.s3cr3t-d]\nrole = 'user'\n",
+			line: 2,
+		},
+		{
+			name: "config.yaml",
+			document: "tokens:\n  s3cr3t-a: 1\n  s3cr3t-b: 2\n" +
+				"grants:\n  s3cr3t-c: {role: admin}\n  s3cr3t-d: {role: user}\n",
+			line: 2,
+		},
+		{
+			name: "config.json",
+			document: "{\"tokens\": {\n\"s3cr3t-a\": 1,\n\"s3cr3t-b\": 2},\n" +
+				"\"grants\": {\"s3cr3t-c\": {\"role\": \"admin\"}, \"s3cr3t-d\": {\"role\": \"user\"}}}",
+			line: 2,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, meta, err := strata.LoadWithMetadata[secretKeyedConfig](
+				strata.WithDefaults(
+					secretKeyedConfig{Tokens: map[strata.Secret]int{"s3cr3t-default": 0}},
+				),
+				strata.WithPath(writeFile(t, test.name, test.document)),
+				strata.WithFormats(filepath.Ext(test.name)),
+				strata.WithContribution(func(_ *secretKeyedConfig, rec *strata.Recorder) error {
+					rec.Record(
+						strata.Origin{
+							Key:      "grants.s3cr3t-e.role",
+							Source:   "custom",
+							RawValue: "s3cr3t-raw",
+						},
+					)
+
+					return nil
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(cfg.Tokens) != 3 || len(cfg.Grants) != 2 {
+				t.Fatalf("config = %+v", cfg)
+			}
+
+			for _, origin := range meta.Origins() {
+				if strings.Contains(origin.Key+origin.RawValue, "s3cr3t") {
+					t.Errorf("Origins() leaks a secret: %+v", origin)
+				}
+			}
+
+			history := meta.History("tokens")
+			if len(history) != 2 || history[0].Source != strata.SourceDefault {
+				t.Fatalf("History(tokens) = %+v, want the default then the file", history)
+			}
+
+			want := strata.Origin{
+				Key:      "tokens",
+				Source:   strata.SourceFile,
+				Path:     history[1].Path,
+				Line:     test.line,
+				RawValue: "[REDACTED]",
+				IsSecret: true,
+			}
+			if origin, found := meta.Where("tokens"); !found || origin != want {
+				t.Errorf("Where(tokens) = %+v, %t; want %+v", origin, found, want)
+			}
+
+			grants := meta.History("grants")
+			if len(grants) == 0 || grants[len(grants)-1].Source != "custom" {
+				t.Fatalf("History(grants) = %+v, want the contribution last", grants)
+			}
+
+			for _, origin := range grants {
+				if origin.Key != "grants" || strings.Contains(origin.RawValue, "s3cr3t") {
+					t.Errorf("History(grants) entry = %+v", origin)
+				}
+			}
+		})
+	}
+}
+
+func TestSecretMapKeysStayOutOfUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	path := writeFile(t, "config.toml", "[grants.s3cr3t-key]\nrol = 'admin'\n")
+	opts := []strata.Option{strata.WithPath(path), strata.WithFormats("toml")}
+
+	_, meta, err := strata.LoadWithMetadata[secretKeyedConfig](opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unknown := meta.UnknownKeys()
+	if len(unknown) != 1 || unknown[0].Key != "grants.[REDACTED].rol" {
+		t.Fatalf("UnknownKeys() = %+v", unknown)
+	}
+
+	_, err = strata.Load[secretKeyedConfig](append(opts, strata.WithStrict())...)
+	if !errors.Is(err, strata.ErrUnknownKey) || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("strict Load error = %v", err)
+	}
+}
+
+func TestInlineSecretMapKeysStayOutOfProvenance(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Host  string
+		Extra map[strata.Secret]int `strata:",inline"`
+	}
+
+	path := writeFile(t, "config.toml", "s3cr3t-a = 1\ns3cr3t-b = 2\n")
+
+	_, meta, err := strata.LoadWithMetadata[config](
+		strata.WithDefaults(config{Extra: map[strata.Secret]int{"s3cr3t-c": 0, "s3cr3t-d": 0}}),
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, origin := range meta.Origins() {
+		if strings.Contains(origin.Key+origin.RawValue, "s3cr3t") {
+			t.Errorf("Origins() leaks a secret: %+v", origin)
+		}
+	}
+
+	if history := meta.History("[REDACTED]"); len(history) != 2 {
+		t.Errorf("History([REDACTED]) = %+v, want one entry per layer", history)
+	}
+}
+
+func TestDecodeErrorsRedactSecretMapKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		document string
+	}{
+		{name: "config.toml", document: "[tokens]\ns3cr3t-key = 's3cr3t-value'\n"},
+		{name: "config.yaml", document: "tokens:\n  s3cr3t-key: s3cr3t-value\n"},
+		{name: "config.json", document: "{\"tokens\": {\n\"s3cr3t-key\": \"s3cr3t-value\"}}"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := strata.Load[secretKeyedConfig](
+				strata.WithPath(writeFile(t, test.name, test.document)),
+				strata.WithFormats(filepath.Ext(test.name)),
+			)
+			if !errors.Is(err, strata.ErrMalformed) || strings.Contains(err.Error(), "s3cr3t") ||
+				!strings.Contains(
+					err.Error(),
+					`line 2: key "tokens.[REDACTED]": invalid value [REDACTED]`,
+				) {
+				t.Fatalf("err = %v, want a redacted failure at tokens.[REDACTED]", err)
+			}
+		})
+	}
+}
+
+func TestDecodeErrorsRedactSecretsNamedWithoutCase(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Pin time.Duration `json:"pin,case:ignore" strata:",secret"`
+	}
+
+	_, err := strata.Load[config](
+		strata.WithPath(writeFile(t, "config.json", `{"PIN": "s3cr3t-pin"}`)),
+		strata.WithFormats("json"),
+	)
+	if !errors.Is(err, strata.ErrMalformed) || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("err = %v, want a redacted failure", err)
+	}
+}
+
+func TestEditErrorsRedactSecretMapKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		original string
+		edit     func(string) error
+		want     error
+	}{
+		{
+			name: "rejected value",
+			edit: func(path string) error {
+				return strata.Set[secretKeyedConfig](path, "tokens.s3cr3t-key", "s3cr3t-value")
+			},
+		},
+		{
+			name: "entry without a value type",
+			edit: func(path string) error {
+				return strata.Set[secretKeyedConfig](path, "grants.s3cr3t-key", "s3cr3t-value")
+			},
+		},
+		{
+			name: "set unknown field",
+			edit: func(path string) error {
+				return strata.Set[secretKeyedConfig](path, "grants.s3cr3t-key.rol", "admin")
+			},
+			want: strata.ErrUnknownKey,
+		},
+		{
+			name: "unset unknown field",
+			edit: func(path string) error {
+				return strata.Unset[secretKeyedConfig](path, "Grants.s3cr3t-key.rol")
+			},
+			want: strata.ErrUnknownKey,
+		},
+		{
+			name:     "set through a scalar",
+			original: "tokens = 5\n",
+			edit: func(path string) error {
+				return strata.Set[secretKeyedConfig](path, "tokens.s3cr3t-key", 1)
+			},
+			want: strata.ErrPathNotMapping,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := test.edit(writeFile(t, "config.toml", test.original))
+			if err == nil {
+				t.Fatal("edit succeeded")
+			}
+
+			if strings.Contains(err.Error(), "s3cr3t") {
+				t.Errorf("error leaks a secret: %v", err)
+			}
+
+			if test.want != nil && !errors.Is(err, test.want) {
+				t.Errorf("err = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
