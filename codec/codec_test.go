@@ -159,6 +159,20 @@ func TestJSONEncodesIndentedSortedJSON(t *testing.T) {
 	}
 }
 
+func TestJSONNullDocumentKeepsTarget(t *testing.T) {
+	t.Parallel()
+
+	got := sampleConfig{Name: "keep", Port: 1, Tags: []string{"a"}}
+	if err := codec.NewJSON().Decode([]byte(" null\n"), &got); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+
+	want := sampleConfig{Name: "keep", Port: 1, Tags: []string{"a"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
+
 func TestCodecNilTarget(t *testing.T) {
 	t.Parallel()
 

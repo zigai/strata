@@ -39,6 +39,11 @@ func (c *JSON) Decode(data []byte, target any) error {
 		return fmt.Errorf("%w: json unmarshal: %w", ErrMalformed, err)
 	}
 
+	// A document holding only null sets nothing.
+	if document.Kind() == jsontext.KindNull {
+		return nil
+	}
+
 	start := len(data) - len(bytes.TrimLeft(data, " \t\r\n"))
 
 	return decodeOverlay(

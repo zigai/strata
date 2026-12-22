@@ -1607,3 +1607,43 @@ func TestMapKeysDecodeThroughTheirTextUnmarshaler(t *testing.T) {
 		})
 	}
 }
+
+func TestNullDocumentKeepsDefaultsAndProvenance(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Name string `json:"name" yaml:"name"`
+		Port int    `json:"port" yaml:"port"`
+	}
+
+	defaults := config{Name: "default", Port: 8080}
+
+	for _, name := range []string{"config.json", "config.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := writeFile(t, name, "null\n")
+
+			got, meta, err := strata.LoadWithMetadata[config](
+				strata.WithDefaults(defaults),
+				strata.WithPath(path),
+				strata.WithFormats(filepath.Ext(name)),
+				strata.WithStrict(),
+			)
+			if err != nil {
+				t.Fatalf("LoadWithMetadata: %v", err)
+			}
+
+			if got != defaults {
+				t.Fatalf("loaded %+v, want defaults %+v", got, defaults)
+			}
+
+			for _, key := range []string{"name", "port"} {
+				origin, ok := meta.Where(key)
+				if !ok || origin.Source != strata.SourceDefault {
+					t.Errorf("Where(%s) = %+v, %t; want default origin", key, origin, ok)
+				}
+			}
+		})
+	}
+}
