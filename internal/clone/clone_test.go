@@ -191,3 +191,51 @@ func TestValueCopiesStorageHeldByUnexportedFields(t *testing.T) {
 		t.Fatalf("writing the copy changed the source: N=%v held=%+v", src.N, src.Held)
 	}
 }
+
+func TestValueKeepsZeroSizedElementSliceBounds(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string][]struct{}{
+		"spare capacity":      make([]struct{}, 2, 5),
+		"empty with capacity": make([]struct{}, 0, 3),
+		"empty":               {},
+		"nil":                 nil,
+	}
+
+	for name, src := range tests {
+		got := clone.Value(src)
+
+		if (got == nil) != (src == nil) || len(got) != len(src) || cap(got) != cap(src) {
+			t.Errorf("%s: got nil=%t len=%d cap=%d, want nil=%t len=%d cap=%d",
+				name, got == nil, len(got), cap(got), src == nil, len(src), cap(src))
+		}
+	}
+
+	arrays := clone.Value(make([][0]int, 0, 4))
+	if arrays == nil || len(arrays) != 0 || cap(arrays) != 4 {
+		t.Errorf("zero-length arrays: got nil=%t len=%d cap=%d, want nil=false len=0 cap=4",
+			arrays == nil, len(arrays), cap(arrays))
+	}
+}
+
+func TestValueCopiesPointerMapKeys(t *testing.T) {
+	t.Parallel()
+
+	k := 10
+	src := map[*int]string{&k: "v"}
+	got := clone.Value(src)
+
+	if len(got) != 1 {
+		t.Fatalf("len(got) = %d, want 1", len(got))
+	}
+
+	for ck, v := range got {
+		if ck == &k {
+			t.Fatalf("cloned map shares pointer key %p with source", ck)
+		}
+
+		if *ck != 10 || v != "v" {
+			t.Fatalf("cloned map entry = (%d, %q), want (10, \"v\")", *ck, v)
+		}
+	}
+}

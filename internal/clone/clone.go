@@ -48,7 +48,7 @@ func Value[T any](v T) T {
 
 	c := cloner{
 		seen:     make(map[reference]reflect.Value),
-		backings: make(map[reference][]backing),
+		backings: nil,
 	}
 	c.copyInto(dst, src)
 
@@ -189,10 +189,19 @@ func (c *cloner) copyMap(dst reflect.Value, src reflect.Value) {
 	copied := reflect.MakeMapWithSize(src.Type(), src.Len())
 	c.seen[key] = copied
 
+	copyKey := hasCopyableRef(src.Type().Key())
+
 	for iter := src.MapRange(); iter.Next(); {
+		mapKey := iter.Key()
+		if copyKey {
+			copiedKey := reflect.New(src.Type().Key()).Elem()
+			c.copyInto(copiedKey, mapKey)
+			mapKey = copiedKey
+		}
+
 		value := reflect.New(src.Type().Elem()).Elem()
 		c.copyInto(value, iter.Value())
-		copied.SetMapIndex(iter.Key(), value)
+		copied.SetMapIndex(mapKey, value)
 	}
 
 	dst.Set(copied)
@@ -208,7 +217,7 @@ func (c *cloner) copySlice(dst reflect.Value, src reflect.Value) {
 
 	size := src.Type().Elem().Size()
 	if size == 0 || src.Cap() == 0 {
-		dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Len()))
+		dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Cap()))
 		return
 	}
 
@@ -225,6 +234,11 @@ func (c *cloner) copySlice(dst reflect.Value, src reflect.Value) {
 	}
 
 	copied := reflect.MakeSlice(src.Type(), src.Cap(), src.Cap())
+
+	if c.backings == nil {
+		c.backings = make(map[reference][]backing)
+	}
+
 	c.backings[key] = append(c.backings[key], backing{start: start, copied: copied})
 
 	whole := src.Slice3(0, src.Cap(), src.Cap())
