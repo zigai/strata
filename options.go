@@ -59,6 +59,19 @@ type typedDecoderCodec[T any] struct {
 	fn func([]byte, *T) error
 }
 
+// EnvPrefix returns the environment variable prefix configured by opts, or "".
+func EnvPrefix(opts ...Option) string {
+	o := defaultLoadOptions()
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(o)
+		}
+	}
+
+	return o.envPrefix
+}
+
 // WithAppName sets the directory name searched under each configuration root,
 // such as <XDG_CONFIG_HOME>/myapp/config.toml.
 //

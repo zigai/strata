@@ -3,6 +3,7 @@ package stratacobra_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -517,8 +518,8 @@ func TestCobraConfigCommandRejectsUnknownSubcommand(t *testing.T) {
 
 	root.SetArgs([]string{"config"})
 
-	if err := root.Execute(); err != nil {
-		t.Fatalf("bare config returned %v, want nil", err)
+	if err := root.Execute(); !errors.Is(err, stratacobra.ErrSubcommandRequired) {
+		t.Fatalf("bare config returned %v, want ErrSubcommandRequired", err)
 	}
 }
 
@@ -597,5 +598,313 @@ func TestCobraFlagsDecodeDurationSlicesAndTextUnmarshaler(t *testing.T) {
 
 	if err := badRoot.Execute(); err == nil {
 		t.Fatal("invalid text-only flag value succeeded, want error")
+	}
+}
+
+func TestCobraConfigFlagIsLongOnly(t *testing.T) {
+	t.Parallel()
+
+	var cfg bridgetest.Config
+
+	root := &cobra.Command{
+		Use:           bridgetest.AppName,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE:          noop,
+	}
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	stratacobra.Bind(root, &cfg, strata.WithoutFileDiscovery())
+
+	if f := root.PersistentFlags().Lookup("config"); f == nil || f.Shorthand != "" {
+		t.Fatalf("--config flag = %+v, want long-only", f)
+	}
+
+	root.SetArgs([]string{"-c", "other.toml"})
+
+	if err := root.Execute(); err == nil ||
+		!strings.Contains(err.Error(), "unknown shorthand flag") {
+		t.Fatalf("-c execution error = %v, want unknown shorthand flag", err)
+	}
+}
+
+func TestCobraNoConfigBypassesFilesAndConflictsWithConfig(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
+	t.Setenv("APP_PORT", "8200")
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("port = 9999\ndb = { port = 7777 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg bridgetest.Config
+
+	root := &cobra.Command{
+		Use:           bridgetest.AppName,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE:          noop,
+	}
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	b := stratacobra.Bind(
+		root,
+		&cfg,
+		strata.WithPath(path),
+		strata.WithFormats("toml"),
+		strata.WithEnvPrefix("APP_"),
+	)
+	b.Flag(root.Flags(), "db.port", "Database port")
+	root.SetArgs([]string{"--no-config", "--db-port", "6100"})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("Execute with --no-config: %v", err)
+	}
+
+	if !b.NoConfig() {
+		t.Fatal("NoConfig() = false, want true")
+	}
+
+	if cfg.Port != 8200 || cfg.DB.Port != 6100 {
+		t.Fatalf("config = %+v, want Port=8200 (env) and DB.Port=6100 (flag)", cfg)
+	}
+
+	if files := b.Metadata().ActiveFiles(); len(files) != 0 {
+		t.Fatalf("ActiveFiles = %v, want empty under --no-config", files)
+	}
+
+	var conflictCfg bridgetest.Config
+
+	conflictRoot := &cobra.Command{
+		Use:           bridgetest.AppName,
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE:          noop,
+	}
+	conflictRoot.SetOut(io.Discard)
+	conflictRoot.SetErr(io.Discard)
+	conflictBind := stratacobra.Bind(conflictRoot, &conflictCfg, strata.WithFormats("toml"))
+	conflictRoot.SetArgs([]string{"--config", path, "--no-config"})
+
+	if err := conflictRoot.Execute(); err == nil {
+		t.Fatal("--config + --no-config succeeded, want error")
+	}
+
+	if err := conflictBind.Load(
+		conflictRoot,
+	); !errors.Is(
+		err,
+		stratacobra.ErrConflictingConfigFlags,
+	) {
+		t.Fatalf("direct Load error = %v, want ErrConflictingConfigFlags", err)
+	}
+}
+
+func TestCobraInitForceAndStderrStatus(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("port = 9999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		cfg    bridgetest.Config
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	)
+
+	root := &cobra.Command{Use: bridgetest.AppName, SilenceErrors: true, SilenceUsage: true}
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	b := stratacobra.Bind(root, &cfg, strata.WithPath(path), strata.WithFormats("toml"))
+	root.AddCommand(b.ConfigCommand())
+
+	root.SetArgs([]string{"config", "init"})
+
+	if err := root.Execute(); !errors.Is(err, strata.ErrFileExists) {
+		t.Fatalf("config init without --force error = %v, want ErrFileExists", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	root.SetArgs([]string{"config", "init", "-f"})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("config init -f error = %v", err)
+	}
+
+	if stdout.Len() != 0 || stderr.String() != "wrote "+path+"\n" {
+		t.Fatalf("init stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	root.SetArgs([]string{"config", "set", "port", "9001"})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("config set error = %v", err)
+	}
+
+	if stdout.Len() != 0 || stderr.String() != path+": set port\n" {
+		t.Fatalf("set stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	root.SetArgs([]string{"config", "unset", "port"})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("config unset error = %v", err)
+	}
+
+	if stdout.Len() != 0 || stderr.String() != path+": unset port\n" {
+		t.Fatalf("unset stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestCobraConfigShowJSON(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(
+		path,
+		[]byte("prot = 1\nport = 8100\ntoken = 'hunter2-secret'\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		cfg    bridgetest.Config
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	)
+
+	root := &cobra.Command{Use: bridgetest.AppName, SilenceErrors: true, SilenceUsage: true}
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	b := stratacobra.Bind(root, &cfg, strata.WithPath(path), strata.WithFormats("toml"))
+	root.AddCommand(b.ConfigCommand())
+
+	root.SetArgs([]string{"config", "show", "--json", "--history"})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("config show --json error = %v", err)
+	}
+
+	if stderr.Len() != 0 {
+		t.Fatalf("config show --json stderr = %q, want empty", stderr.String())
+	}
+
+	var parsed struct {
+		Settings []struct {
+			Key      string `json:"key"`
+			Value    string `json:"value"`
+			Source   string `json:"source"`
+			Location string `json:"location"`
+			History  []struct {
+				Value string `json:"value"`
+			} `json:"history"`
+		} `json:"settings"`
+		UnknownKeys []struct {
+			Key        string `json:"key"`
+			Path       string `json:"path"`
+			Line       int    `json:"line"`
+			Suggestion string `json:"suggestion"`
+		} `json:"unknown_keys"`
+	}
+
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, stdout.String())
+	}
+
+	if strings.Contains(stdout.String(), "hunter2-secret") {
+		t.Fatalf("JSON leaked secret:\n%s", stdout.String())
+	}
+
+	if len(parsed.UnknownKeys) != 1 || parsed.UnknownKeys[0].Key != "prot" ||
+		parsed.UnknownKeys[0].Suggestion != "port" {
+		t.Fatalf("unknown_keys = %+v", parsed.UnknownKeys)
+	}
+
+	foundPort := false
+
+	for _, s := range parsed.Settings {
+		if s.Key == "port" {
+			foundPort = true
+
+			if s.Value != "8100" || len(s.History) == 0 || s.History[0].Value != "8080" {
+				t.Fatalf("port setting = %+v", s)
+			}
+		}
+	}
+
+	if !foundPort {
+		t.Fatalf("port missing from settings: %+v", parsed.Settings)
+	}
+
+	// Empty / nil metadata emits "settings": [] rather than null.
+	var (
+		emptyCfg    bridgetest.Config
+		emptyStdout bytes.Buffer
+		emptyStderr bytes.Buffer
+	)
+
+	emptyRoot := &cobra.Command{Use: bridgetest.AppName, SilenceErrors: true, SilenceUsage: true}
+	emptyRoot.SetOut(&emptyStdout)
+	emptyRoot.SetErr(&emptyStderr)
+	emptyBind := stratacobra.Bind(emptyRoot, &emptyCfg, strata.WithoutFileDiscovery())
+	cfgCmd := emptyBind.ConfigCommand()
+	stratacobra.SkipLoad(cfgCmd)
+	emptyRoot.AddCommand(cfgCmd)
+	emptyRoot.SetArgs([]string{"config", "show", "--json"})
+
+	if err := emptyRoot.Execute(); err != nil {
+		t.Fatalf("config show --json with nil meta error = %v", err)
+	}
+
+	if !strings.Contains(emptyStdout.String(), `"settings": []`) {
+		t.Fatalf("nil metadata JSON = %q, want \"settings\": []", emptyStdout.String())
+	}
+}
+
+func TestCobraBindingGetters(t *testing.T) {
+	t.Parallel()
+
+	var cfg bridgetest.Config
+
+	path := filepath.Join(t.TempDir(), "example.toml")
+	if err := os.WriteFile(path, []byte("port = 8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root := &cobra.Command{Use: bridgetest.AppName, RunE: noop}
+	b := stratacobra.Bind(root, &cfg, strata.WithFormats("toml"), strata.WithoutFileDiscovery())
+	root.SetArgs([]string{"--config", path})
+
+	if err := root.Execute(); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	if b.Root() != root {
+		t.Fatal("Root() did not return root command")
+	}
+
+	if b.ConfigPath() != path {
+		t.Fatalf("ConfigPath() = %q, want %q", b.ConfigPath(), path)
+	}
+
+	if len(b.Options()) == 0 {
+		t.Fatal("Options() returned empty slice")
+	}
+
+	if !b.IsUnsetSecret("token") {
+		t.Fatal("IsUnsetSecret(token) = false, want true")
+	}
+
+	if b.IsUnsetSecret("port") {
+		t.Fatal("IsUnsetSecret(port) = true, want false")
 	}
 }

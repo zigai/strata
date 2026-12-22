@@ -26,7 +26,7 @@ func newRootCommand() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	// Adds -c/--config and loads defaults, config files, MYAPP_* variables,
+	// Adds --config and --no-config and loads defaults, config files, MYAPP_* variables,
 	// and changed flags before commands under root run.
 	b := stratacobra.Bind(
 		root, &cfg,

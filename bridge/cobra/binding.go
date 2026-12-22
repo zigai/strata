@@ -1,6 +1,8 @@
 package stratacobra
 
 import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -25,6 +28,16 @@ const (
 	skipSelfLoadAnnotation = "github.com/zigai/strata/skip-self-load"
 )
 
+var (
+	// ErrSubcommandRequired is returned when a group command such as config is
+	// invoked without a subcommand.
+	ErrSubcommandRequired = errors.New("subcommand required")
+
+	// ErrConflictingConfigFlags is returned when both --config and --no-config
+	// are set.
+	ErrConflictingConfigFlags = errors.New("--config and --no-config cannot be used together")
+)
+
 type boundFlag struct {
 	target plan.Leaf
 	flag   *pflag.Flag
@@ -38,13 +51,42 @@ type missingConfigError struct {
 // Binding connects Cobra flags to a configuration struct and keeps the metadata
 // from its most recent successful load.
 type Binding[T any] struct {
-	root       *cobra.Command
-	cfg        *T
-	opts       []strata.Option
-	configPath string
-	meta       *strata.Metadata
-	flags      []boundFlag
-	defaults   reflect.Value
+	root         *cobra.Command
+	cfg          *T
+	opts         []strata.Option
+	configPath   string
+	configEnvVar string
+	noConfig     bool
+	meta         *strata.Metadata
+	flags        []boundFlag
+	defaults     reflect.Value
+}
+
+type showJSONHistoryEntry struct {
+	Value    string `json:"value"`
+	Source   string `json:"source"`
+	Location string `json:"location"`
+}
+
+type showJSONSetting struct {
+	Key      string                 `json:"key"`
+	Value    string                 `json:"value"`
+	Source   string                 `json:"source"`
+	Location string                 `json:"location"`
+	History  []showJSONHistoryEntry `json:"history,omitempty"`
+}
+
+type showJSONUnknownKey struct {
+	Key        string `json:"key"`
+	Source     string `json:"source,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Line       int    `json:"line,omitempty"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+type showJSONOutput struct {
+	Settings    []showJSONSetting    `json:"settings"`
+	UnknownKeys []showJSONUnknownKey `json:"unknown_keys,omitempty"`
 }
 
 func (e *missingConfigError) Error() string {
@@ -59,9 +101,9 @@ func (e *missingConfigError) Unwrap() error { return fs.ErrNotExist }
 // replacing PersistentPreRunE afterward removes this load step, and a later
 // PersistentPreRun is ignored while PersistentPreRunE is set.
 //
-// Bind adds persistent -c/--config flags. It uses root's name for system and
-// user file discovery unless a later WithAppName option overrides it. It panics
-// if root or cfg is nil, or cfg does not point to a struct. Pass
+// Bind adds persistent --config and --no-config flags. It uses root's name for
+// system and user file discovery unless a later WithAppName option overrides
+// it. It panics if root or cfg is nil, or cfg does not point to a struct. Pass
 // [strata.WithFormats] to enable file loading; without it, command execution
 // returns [strata.ErrNoFormats].
 func Bind[T any](root *cobra.Command, cfg *T, opts ...strata.Option) *Binding[T] {
@@ -75,17 +117,29 @@ func Bind[T any](root *cobra.Command, cfg *T, opts ...strata.Option) *Binding[T]
 	}
 
 	resolvedOpts := append([]strata.Option{strata.WithAppName(root.Name())}, opts...)
+	configEnvVar := ""
+
+	if prefix := strings.TrimSpace(strata.EnvPrefix(resolvedOpts...)); prefix != "" {
+		configEnvVar = prefix + "CONFIG"
+	}
+
 	b := &Binding[T]{
-		root:       root,
-		cfg:        cfg,
-		opts:       resolvedOpts,
-		configPath: "",
-		meta:       nil,
-		flags:      nil,
-		defaults:   reflect.ValueOf(defaults),
+		root:         root,
+		cfg:          cfg,
+		opts:         resolvedOpts,
+		configPath:   "",
+		configEnvVar: configEnvVar,
+		noConfig:     false,
+		meta:         nil,
+		flags:        nil,
+		defaults:     reflect.ValueOf(defaults),
 	}
 	root.PersistentFlags().
-		StringVarP(&b.configPath, "config", "c", "", "config file to load on top of the user config")
+		StringVar(&b.configPath, "config", "", "Config file to load on top of the user config")
+	_ = root.MarkPersistentFlagFilename("config")
+	root.PersistentFlags().
+		BoolVar(&b.noConfig, "no-config", false, "Bypass loading configuration files from disk")
+	root.MarkFlagsMutuallyExclusive("config", "no-config")
 	previous := root.PersistentPreRun
 	previousE := root.PersistentPreRunE
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
@@ -171,12 +225,17 @@ func isDefaultCompletionCommand(cmd *cobra.Command) bool {
 // using the field's type and SetDefaults value. The flag name joins the key's
 // tokens with hyphens, as in --db-port. Invalid, unsupported, or secret keys
 // panic, as do duplicate flag names in the same flag set.
-func (b *Binding[T]) Flag(flagSet *pflag.FlagSet, key string, usage string) {
-	b.FlagP(flagSet, key, "", usage)
+func (b *Binding[T]) Flag(flagSet *pflag.FlagSet, key string, usage string) *pflag.Flag {
+	return b.FlagP(flagSet, key, "", usage)
 }
 
 // FlagP is Flag with a shorthand flag name.
-func (b *Binding[T]) FlagP(flagSet *pflag.FlagSet, key string, shorthand string, usage string) {
+func (b *Binding[T]) FlagP(
+	flagSet *pflag.FlagSet,
+	key string,
+	shorthand string,
+	usage string,
+) *pflag.Flag {
 	if flagSet == nil {
 		panic("stratacobra.Flag requires a flag set")
 	}
@@ -202,7 +261,10 @@ func (b *Binding[T]) FlagP(flagSet *pflag.FlagSet, key string, shorthand string,
 		panic(err)
 	}
 
-	b.flags = append(b.flags, boundFlag{target: target, flag: flagSet.Lookup(target.FlagName)})
+	flag := flagSet.Lookup(target.FlagName)
+	b.flags = append(b.flags, boundFlag{target: target, flag: flag})
+
+	return flag
 }
 
 // Load merges defaults, files, environment, and changed flags into the bound
@@ -214,11 +276,27 @@ func (b *Binding[T]) Load(cmd *cobra.Command) error {
 		}
 	}
 
+	if b.noConfig && b.configPath != "" {
+		return ErrConflictingConfigFlags
+	}
+
+	if cmd != nil {
+		if err := cmd.ValidateRequiredFlags(); err != nil {
+			return fmt.Errorf("validate required flags: %w", err)
+		}
+
+		if err := cmd.ValidateFlagGroups(); err != nil {
+			return fmt.Errorf("validate flag groups: %w", err)
+		}
+	}
+
 	cmd.SilenceUsage = true
 
 	opts := append([]strata.Option(nil), b.opts...)
-	if b.configPath != "" {
-		opts = append(opts, strata.WithPath(b.configPath))
+	if b.noConfig {
+		opts = append(opts, strata.WithOptionalPath(""), strata.WithoutFileDiscovery())
+	} else if effPath, _ := b.effectiveConfigPath(); effPath != "" {
+		opts = append(opts, strata.WithPath(effPath))
 	}
 
 	opts = append(opts, strata.WithContribution(func(target *T, rec *strata.Recorder) error {
@@ -254,12 +332,63 @@ func (b *Binding[T]) Load(cmd *cobra.Command) error {
 // the first load.
 func (b *Binding[T]) Metadata() *strata.Metadata { return b.meta }
 
-// EditPath returns the file used for edits: --config or WithPath when set,
-// otherwise the user-layer file selected by the loading options.
+// ConfigPath returns the explicit configuration path set via --config or the
+// <PREFIX>CONFIG environment variable.
+func (b *Binding[T]) ConfigPath() string {
+	path, _ := b.effectiveConfigPath()
+	return path
+}
+
+// ConfigPathSource returns "--config", the <PREFIX>CONFIG environment variable
+// name, or "" when no explicit override is active.
+func (b *Binding[T]) ConfigPathSource() string {
+	_, source := b.effectiveConfigPath()
+	return source
+}
+
+// ConfigEnvVar returns the derived <PREFIX>CONFIG environment variable name,
+// or "" when no environment prefix was configured.
+func (b *Binding[T]) ConfigEnvVar() string { return b.configEnvVar }
+
+func (b *Binding[T]) effectiveConfigPath() (string, string) {
+	if b.configPath != "" {
+		return b.configPath, "--config"
+	}
+
+	if b.configEnvVar != "" {
+		if val := strings.TrimSpace(os.Getenv(b.configEnvVar)); val != "" {
+			return val, b.configEnvVar
+		}
+	}
+
+	return "", ""
+}
+
+// NoConfig reports whether --no-config was set.
+func (b *Binding[T]) NoConfig() bool { return b.noConfig }
+
+// Options returns a copy of the base strata options registered on this binding.
+func (b *Binding[T]) Options() []strata.Option { return slices.Clone(b.opts) }
+
+// Root returns the root Cobra command passed to [Bind].
+func (b *Binding[T]) Root() *cobra.Command { return b.root }
+
+// IsUnsetSecret reports whether key names a secret field whose current value
+// is zero.
+func (b *Binding[T]) IsUnsetSecret(key string) bool {
+	if b == nil || b.cfg == nil {
+		return false
+	}
+
+	return plan.IsUnsetSecret(reflect.ValueOf(*b.cfg), key)
+}
+
+// EditPath returns the file used for edits: --config, <PREFIX>CONFIG, or
+// WithPath when set, otherwise the user-layer file selected by the loading options.
 func (b *Binding[T]) EditPath() (string, error) {
 	opts := append([]strata.Option(nil), b.opts...)
-	if b.configPath != "" {
-		opts = append(opts, strata.WithPath(b.configPath))
+	if effPath, _ := b.effectiveConfigPath(); effPath != "" {
+		opts = append(opts, strata.WithPath(effPath))
 	}
 
 	path, err := strata.EditPath(opts...)
@@ -346,7 +475,10 @@ func (b *Binding[T]) ConfigCommand() *cobra.Command {
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{skipSelfLoadAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return cmd.Help()
+			cmd.SilenceUsage = true
+			_ = cmd.Help()
+
+			return ErrSubcommandRequired
 		},
 	}
 	set := b.configSetCommand()
@@ -360,19 +492,95 @@ func (b *Binding[T]) ConfigCommand() *cobra.Command {
 }
 
 func (b *Binding[T]) configShowCommand() *cobra.Command {
-	var showHistory bool
+	var (
+		showHistory bool
+		jsonOutput  bool
+	)
 
 	cmd := &cobra.Command{
 		Use:   "show",
 		Short: "Show every setting and where its value came from",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if jsonOutput {
+				return b.writeConfigShowJSON(cmd, showHistory)
+			}
+
 			return b.writeConfigShow(cmd, showHistory)
 		},
 	}
-	cmd.Flags().BoolVar(&showHistory, "history", false, "show overridden values from lower layers")
+	cmd.Flags().BoolVar(&showHistory, "history", false, "Show overridden values from lower layers")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit configuration as JSON")
 
 	return cmd
+}
+
+func (b *Binding[T]) writeConfigShowJSON(cmd *cobra.Command, showHistory bool) error {
+	origins := b.meta.Origins()
+	settings := make([]showJSONSetting, 0, len(origins))
+
+	for _, origin := range origins {
+		value := origin.RawValue
+		if b.IsUnsetSecret(origin.Key) {
+			value = "(unset)"
+		}
+
+		entry := showJSONSetting{
+			Key:      origin.Key,
+			Value:    value,
+			Source:   string(origin.Source),
+			Location: origin.Location(),
+			History:  nil,
+		}
+
+		if showHistory {
+			history := b.meta.History(origin.Key)
+			if len(history) > 1 {
+				entry.History = make([]showJSONHistoryEntry, 0, len(history)-1)
+				for _, prior := range slices.Backward(history[:len(history)-1]) {
+					entry.History = append(entry.History, showJSONHistoryEntry{
+						Value:    prior.RawValue,
+						Source:   string(prior.Source),
+						Location: prior.Location(),
+					})
+				}
+			}
+		}
+
+		settings = append(settings, entry)
+	}
+
+	unknown := b.meta.UnknownKeys()
+
+	var unknownEntries []showJSONUnknownKey
+	if len(unknown) > 0 {
+		unknownEntries = make([]showJSONUnknownKey, 0, len(unknown))
+		for _, item := range unknown {
+			unknownEntries = append(unknownEntries, showJSONUnknownKey{
+				Key:        item.Key,
+				Source:     string(item.Source),
+				Path:       item.Path,
+				Line:       item.Line,
+				Suggestion: item.Suggestion,
+			})
+		}
+	}
+
+	payload := showJSONOutput{
+		Settings:    settings,
+		UnknownKeys: unknownEntries,
+	}
+
+	data, err := json.Marshal(payload, jsontext.WithIndent("  "))
+	if err != nil {
+		return fmt.Errorf("encode configuration JSON: %w", err)
+	}
+
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", data); err != nil {
+		return fmt.Errorf("write configuration JSON: %w", err)
+	}
+
+	return nil
 }
 
 func (b *Binding[T]) writeConfigShow(cmd *cobra.Command, showHistory bool) error {
@@ -449,7 +657,7 @@ func (b *Binding[T]) configUnsetCommand() *cobra.Command {
 				return err
 			}
 
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: unset %s\n", path, args[0])
+			_, err = fmt.Fprintf(cmd.ErrOrStderr(), "%s: unset %s\n", path, args[0])
 			if err != nil {
 				return fmt.Errorf("write unset result: %w", err)
 			}
@@ -472,7 +680,7 @@ func (b *Binding[T]) configSetCommand() *cobra.Command {
 				return err
 			}
 
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: set %s\n", path, args[0])
+			_, err = fmt.Fprintf(cmd.ErrOrStderr(), "%s: set %s\n", path, args[0])
 			if err != nil {
 				return fmt.Errorf("write set result: %w", err)
 			}
@@ -483,19 +691,26 @@ func (b *Binding[T]) configSetCommand() *cobra.Command {
 }
 
 func (b *Binding[T]) configInitCommand() *cobra.Command {
-	return &cobra.Command{
+	var force bool
+
+	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Write a config file with every default filled in",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 
-			path, err := b.Init()
+			var initOpts []strata.Option
+			if force {
+				initOpts = append(initOpts, strata.WithOverwrite())
+			}
+
+			path, err := b.Init(initOpts...)
 			if err != nil {
 				return err
 			}
 
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", path)
+			_, err = fmt.Fprintf(cmd.ErrOrStderr(), "wrote %s\n", path)
 			if err != nil {
 				return fmt.Errorf("write init result: %w", err)
 			}
@@ -503,6 +718,9 @@ func (b *Binding[T]) configInitCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Overwrite an existing configuration file")
+
+	return cmd
 }
 
 func (b *Binding[T]) configPathCommand() *cobra.Command {

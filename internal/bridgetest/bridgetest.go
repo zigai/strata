@@ -212,10 +212,10 @@ func editsSkipLoadingABrokenFile(t *testing.T, bridge Bridge) {
 		"token",
 		"private-value",
 	); strings.Contains(
-		out,
+		out+app.Stderr(),
 		"private-value",
 	) {
-		t.Fatalf("config set echoed the secret: %q", out)
+		t.Fatalf("config set echoed the secret: %q", out+app.Stderr())
 	}
 
 	mustRun(t, app, "--config", path, "serve")
@@ -398,8 +398,15 @@ func setReportsThePathAndNeedsAFile(t *testing.T, bridge Bridge) {
 
 	app := bridge(t, &cfg, App{Options: []strata.Option{strata.WithPath(path)}, Commands: nil})
 
-	if out := mustRun(t, app, "config", "set", "port", "9000"); out != path+": set port\n" {
-		t.Fatalf("config set printed %q, want %q", out, path+": set port\n")
+	if out := mustRun(
+		t,
+		app,
+		"config",
+		"set",
+		"port",
+		"9000",
+	); out+app.Stderr() != path+": set port\n" {
+		t.Fatalf("config set printed %q, want %q", out+app.Stderr(), path+": set port\n")
 	}
 
 	missing := filepath.Join(t.TempDir(), "config.toml")
@@ -427,8 +434,8 @@ func editsUseFormatAliases(t *testing.T, bridge Bridge) {
 	})
 
 	path := mustRun(t, app, "config", "init")
-	if !strings.Contains(path, "config.conf") {
-		t.Fatalf("config init printed %q, want the alias file", path)
+	if !strings.Contains(path+app.Stderr(), "config.conf") {
+		t.Fatalf("config init printed %q, want the alias file", path+app.Stderr())
 	}
 
 	mustRun(t, app, "config", "set", "port", "9000")
@@ -510,8 +517,12 @@ func historyAndUnset(t *testing.T, bridge Bridge) {
 	})
 
 	unsetOut := mustRun(t, repairApp, "--config", broken, "config", "unset", "port")
-	if !strings.Contains(unsetOut, broken+": unset port") {
-		t.Fatalf("config unset printed %q, want %q", unsetOut, broken+": unset port")
+	if !strings.Contains(unsetOut+repairApp.Stderr(), broken+": unset port") {
+		t.Fatalf(
+			"config unset printed %q, want %q",
+			unsetOut+repairApp.Stderr(),
+			broken+": unset port",
+		)
 	}
 
 	mustRun(t, repairApp, "--config", broken, "serve")

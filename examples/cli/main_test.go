@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"io"
 	"regexp"
 	"strings"
 	"testing"
@@ -15,14 +14,15 @@ func TestExampleWorkflow(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_DIRS", t.TempDir())
 
-	if out := mustRun(t, "serve", "-p", "9000"); !strings.Contains(out, "on :9000") {
+	if out, _ := mustRun(t, "serve", "-p", "9000"); !strings.Contains(out, "on :9000") {
 		t.Fatalf("serve -p 9000 printed %q", out)
 	}
 
-	path := strings.TrimPrefix(strings.TrimSpace(mustRun(t, "config", "init")), "wrote ")
+	_, initErr := mustRun(t, "config", "init")
+	path := strings.TrimPrefix(strings.TrimSpace(initErr), "wrote ")
 	mustRun(t, "config", "set", "port", "9001")
 
-	if out := mustRun(
+	if out, _ := mustRun(
 		t,
 		"config",
 		"show",
@@ -31,7 +31,7 @@ func TestExampleWorkflow(t *testing.T) {
 		t.Fatalf("config show lacks port 9001 from %s:\n%s", path, out)
 	}
 
-	if _, err := run(
+	if _, _, err := run(
 		t,
 		"config",
 		"set",
@@ -44,34 +44,37 @@ func TestExampleWorkflow(t *testing.T) {
 
 	mustRun(t, "config", "set", "port", "0")
 
-	_, err := run(t, "serve")
+	_, _, err := run(t, "serve")
 	if err == nil || !strings.Contains(err.Error(), "must be between 1 and 65535") ||
 		!strings.Contains(err.Error(), path) {
 		t.Fatalf("serve with port 0: err = %v, want the range error naming %s", err, path)
 	}
 }
 
-func run(t *testing.T, args ...string) (string, error) {
+func run(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
 
-	var out bytes.Buffer
+	var (
+		out    bytes.Buffer
+		errOut bytes.Buffer
+	)
 
 	root := newRootCommand()
 	root.SetOut(&out)
-	root.SetErr(io.Discard)
+	root.SetErr(&errOut)
 	root.SetArgs(args)
 	err := root.Execute()
 
-	return out.String(), err
+	return out.String(), errOut.String(), err
 }
 
-func mustRun(t *testing.T, args ...string) string {
+func mustRun(t *testing.T, args ...string) (string, string) {
 	t.Helper()
 
-	out, err := run(t, args...)
+	out, errOut, err := run(t, args...)
 	if err != nil {
 		t.Fatalf("myapp %s: %v", strings.Join(args, " "), err)
 	}
 
-	return out
+	return out, errOut
 }
