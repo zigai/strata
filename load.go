@@ -4,9 +4,11 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/zigai/strata/codec"
@@ -347,15 +349,28 @@ func resolveFormats(formats []string, reg *codec.Registry) ([]string, error) {
 }
 
 func resolveFormatAliases(opts *loadOptions) error {
-	for alias, target := range opts.formatAliases {
-		resolvedTarget := target
+	aliases := slices.Sorted(maps.Keys(opts.formatAliases))
+	resolvedTargets := make(map[string]string, len(aliases))
+	resolvedCodecs := make(map[string]Codec, len(aliases))
 
-		for range len(opts.formatAliases) {
-			if next, ok := opts.formatAliases[resolvedTarget]; ok {
-				resolvedTarget = next
-			} else {
+	for _, alias := range aliases {
+		target := opts.formatAliases[alias]
+		resolvedTarget := target
+		visited := map[string]bool{alias: true}
+
+		for {
+			if visited[resolvedTarget] {
+				return fmt.Errorf("%w: cyclic format alias %q", ErrUnsupportedFormat, alias)
+			}
+
+			visited[resolvedTarget] = true
+
+			next, ok := opts.formatAliases[resolvedTarget]
+			if !ok {
 				break
 			}
+
+			resolvedTarget = next
 		}
 
 		targetCodec, ok := opts.codecs.Get(resolvedTarget)
@@ -363,8 +378,13 @@ func resolveFormatAliases(opts *loadOptions) error {
 			return fmt.Errorf("%w for format alias target %q", ErrUnsupportedFormat, target)
 		}
 
-		opts.codecs.Register(alias, targetCodec)
-		opts.formatAliases[alias] = resolvedTarget
+		resolvedTargets[alias] = resolvedTarget
+		resolvedCodecs[alias] = targetCodec
+	}
+
+	for _, alias := range aliases {
+		opts.codecs.Register(alias, resolvedCodecs[alias])
+		opts.formatAliases[alias] = resolvedTargets[alias]
 	}
 
 	return nil

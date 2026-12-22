@@ -1608,6 +1608,28 @@ func TestMapKeysDecodeThroughTheirTextUnmarshaler(t *testing.T) {
 	}
 }
 
+func TestWithFormatAliasRejectsCyclesDeterministically(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Port int `json:"port" toml:"port"`
+	}
+
+	path := writeFile(t, "config.toml", `{"port": 9090}`)
+
+	for range 20 {
+		_, err := strata.Load[config](
+			strata.WithPath(path),
+			strata.WithFormatAlias(".toml", ".json"),
+			strata.WithFormatAlias(".json", ".toml"),
+			strata.WithFormats("toml"),
+		)
+		if !errors.Is(err, strata.ErrUnsupportedFormat) {
+			t.Fatalf("cyclic WithFormatAlias err = %v, want ErrUnsupportedFormat", err)
+		}
+	}
+}
+
 func TestNullDocumentKeepsDefaultsAndProvenance(t *testing.T) {
 	t.Parallel()
 
