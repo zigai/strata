@@ -576,12 +576,19 @@ func TestEnvLeavesANilUnexportedEmbeddedPointerUnbound(t *testing.T) {
 
 	t.Setenv("APP_AREA", "from-env")
 
-	cfg, err := strata.Load[config](strata.WithEnvPrefix("APP"), strata.WithoutFileDiscovery())
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithEnvPrefix("APP"),
+		strata.WithoutFileDiscovery(),
+	)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
 	if cfg.unexportedEnvBase != nil {
 		t.Fatalf("embedded pointer = %+v, want nil", cfg.unexportedEnvBase)
+	}
+
+	if origin, found := meta.Where("area"); found && origin.Source == strata.SourceEnv {
+		t.Fatalf("Where(area) = %+v, want no env origin for unbound nil pointer", origin)
 	}
 }

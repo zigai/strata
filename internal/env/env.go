@@ -456,6 +456,10 @@ func bindPointerStructField(
 		)
 	}
 
+	if !field.CanSet() {
+		return nil
+	}
+
 	tmp := reflect.New(elemType)
 	boundCount := 0
 
