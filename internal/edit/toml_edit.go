@@ -1190,12 +1190,52 @@ func formatTableHeader(parts []string) string {
 	return strings.Join(formatted, ".")
 }
 
+const (
+	tomlMinPrintableASCII = 0x20
+	tomlDEL               = 0x7F
+)
+
 func formatTOMLKey(key string) string {
 	if isBareTOMLKey(key) {
 		return key
 	}
 
-	return fmt.Sprintf("%q", key)
+	return quoteTOMLString(key)
+}
+
+func quoteTOMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < tomlMinPrintableASCII || r == tomlDEL {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+
+	b.WriteByte('"')
+
+	return b.String()
 }
 
 func isBareTOMLKey(s string) bool {

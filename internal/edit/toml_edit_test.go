@@ -706,3 +706,23 @@ func TestUpdateTOMLMultilineInlineTable(t *testing.T) {
 		t.Errorf("lost trailing comment:\n%s", got)
 	}
 }
+
+func TestUpdateTOMLControlCharKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{"a\x00b", "a\x07b", "a\x0bb", "a\x7fb"} {
+		got, err := edit.UpdateTOML(nil, []string{key}, 1)
+		if err != nil {
+			t.Fatalf("UpdateTOML(%q): %v", key, err)
+		}
+
+		var doc map[string]any
+		if err := toml.Unmarshal(got, &doc); err != nil {
+			t.Fatalf("Unmarshal(%q) for key %q: %v", got, key, err)
+		}
+
+		if doc[key] != int64(1) {
+			t.Fatalf("doc[%q] = %#v, want 1 (raw: %q)", key, doc[key], got)
+		}
+	}
+}
