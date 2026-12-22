@@ -194,11 +194,17 @@ func SetAll[T any](targetPath string, changes []Change, opts ...Option) error {
 }
 
 func editFormat(opts *loadOptions, resolvedPath string, targetPath string) string {
-	if ext := opts.fileFormat(resolvedPath); ext != "" {
+	ext := opts.fileFormat(resolvedPath)
+	if _, ok := builtinFormats.Get(ext); ok {
 		return ext
 	}
 
-	return opts.fileFormat(targetPath)
+	targetExt := opts.fileFormat(targetPath)
+	if _, ok := builtinFormats.Get(targetExt); ok || ext == "" {
+		return targetExt
+	}
+
+	return ext
 }
 
 func (e *unknownSetKeyError) Error() string { return e.path + ": " + e.unknown.String() }
