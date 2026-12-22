@@ -59,10 +59,26 @@ func (l *Lock) Release() error {
 	return nil
 }
 
+const maxSymlinkHops = 40
+
+var errTooManySymlinks = errors.New("too many levels of symbolic links")
+
 // Resolve returns the file a write to targetPath replaces: the end of its
 // symlink chain, even when that end does not exist yet, so a write updates the
 // linked file instead of replacing the link.
 func Resolve(targetPath string) (string, error) {
+	return resolvePath(targetPath, 0)
+}
+
+func resolvePath(targetPath string, depth int) (string, error) {
+	if targetPath == "" {
+		return "", nil
+	}
+
+	if depth > maxSymlinkHops {
+		return "", fmt.Errorf("resolve %s: %w", targetPath, errTooManySymlinks)
+	}
+
 	resolved, err := filepath.EvalSymlinks(targetPath)
 	if err == nil {
 		return resolved, nil
@@ -78,25 +94,40 @@ func Resolve(targetPath string) (string, error) {
 		return "", fmt.Errorf("resolve %s: %w", targetPath, err)
 	}
 
-	info, statErr := os.Lstat(targetPath)
+	dir := filepath.Dir(targetPath)
+	resolvedDir := dir
+
+	if dir != targetPath {
+		resolvedDir, err = resolvePath(dir, depth)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	candidate := targetPath
+	if dir != targetPath {
+		candidate = filepath.Join(resolvedDir, filepath.Base(targetPath))
+	}
+
+	info, statErr := os.Lstat(candidate)
 	if errors.Is(statErr, fs.ErrNotExist) || statErr == nil && info.Mode()&fs.ModeSymlink == 0 {
-		return targetPath, nil
+		return candidate, nil
 	}
 
 	if statErr != nil {
-		return "", fmt.Errorf("stat %s: %w", targetPath, statErr)
+		return "", fmt.Errorf("stat %s: %w", candidate, statErr)
 	}
 
-	link, err := os.Readlink(targetPath)
+	link, err := os.Readlink(candidate)
 	if err != nil {
-		return "", fmt.Errorf("read symlink %s: %w", targetPath, err)
+		return "", fmt.Errorf("read symlink %s: %w", candidate, err)
 	}
 
 	if !filepath.IsAbs(link) {
-		link = filepath.Join(filepath.Dir(targetPath), link)
+		link = filepath.Join(resolvedDir, link)
 	}
 
-	return Resolve(link)
+	return resolvePath(link, depth+1)
 }
 
 func tempFilePrefix(targetPath string) string {

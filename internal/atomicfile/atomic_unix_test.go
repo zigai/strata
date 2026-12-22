@@ -115,3 +115,58 @@ func TestReaderOpenedBeforeTheWriteSeesTheOldFile(t *testing.T) {
 		t.Fatalf("new open reads %q, %v; want the new file", data, err)
 	}
 }
+
+func TestResolveDanglingRelativeSymlinkUnderSymlinkedDir(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realDir := filepath.Join(root, "realdir")
+	deepDir := filepath.Join(root, "sub1", "sub2")
+
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("../final.toml", filepath.Join(realDir, "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+
+	aliasDir := filepath.Join(deepDir, "alias")
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := atomicfile.Resolve(filepath.Join(aliasDir, "config.toml"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	want, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want = filepath.Join(want, "final.toml")
+	if got != want {
+		t.Fatalf("Resolve = %q, want %q", got, want)
+	}
+}
+
+func TestResolveRejectsDanglingSymlinkLoop(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	loop := filepath.Join(root, "loop.toml")
+
+	if err := os.Symlink("missing/../loop.toml", loop); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := atomicfile.Resolve(loop); err == nil {
+		t.Fatalf("Resolve(%q) = %q, want error on dangling symlink loop", loop, got)
+	}
+}
