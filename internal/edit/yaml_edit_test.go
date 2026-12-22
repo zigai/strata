@@ -478,3 +478,250 @@ func TestUpdateYAMLThroughAliasOfNull(t *testing.T) {
 		t.Fatalf("b = %#v, want mapping with A: 1", got["b"])
 	}
 }
+
+func TestUpdateYAMLQuotesLiteralMergeKeyName(t *testing.T) {
+	t.Parallel()
+
+	out, err := edit.UpdateYAML(nil, []string{"<<"}, -5)
+	if err != nil {
+		t.Fatalf("UpdateYAML: %v", err)
+	}
+
+	var got map[string]any
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("Unmarshal(%q): %v", out, err)
+	}
+
+	if got["<<"] != -5 {
+		t.Fatalf("got = %#v, want << == -5 (raw: %q)", got, out)
+	}
+
+	merged := "base: &b\n  host: localhost\n  port: 8080\nservice:\n  <<: *b\n  port: 9000\n"
+
+	out, err = edit.UpdateYAML([]byte(merged), []string{"service", "<<"}, "literal")
+	if err != nil {
+		t.Fatalf("UpdateYAML with merge key: %v", err)
+	}
+
+	got = nil
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("Unmarshal(%q): %v", out, err)
+	}
+
+	svc, _ := got["service"].(map[string]any)
+	if svc["host"] != "localhost" || svc["port"] != 9000 || svc["<<"] != "literal" {
+		t.Fatalf(
+			"service = %#v, want host=localhost, port=9000, <<=\"literal\"\nraw:\n%s",
+			svc,
+			out,
+		)
+	}
+}
+
+func TestDeleteYAMLHandlesMergeInheritedKeys(t *testing.T) {
+	t.Parallel()
+
+	input := []byte("base: &b\n  host: localhost\n  port: 8080\nservice:\n  <<: *b\n  port: 9000\n")
+
+	out, err := edit.DeleteYAML(input, []string{"service", "host"})
+	if err != nil {
+		t.Fatalf("DeleteYAML inherited key: %v", err)
+	}
+
+	var got map[string]map[string]any
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("Unmarshal(%q): %v", out, err)
+	}
+
+	if _, exists := got["service"]["host"]; exists {
+		t.Fatalf("service.host survived DeleteYAML: %#v\nraw:\n%s", got["service"], out)
+	}
+
+	if got["service"]["port"] != 9000 || got["base"]["host"] != "localhost" {
+		t.Fatalf("unexpected document after deleting inherited key: %#v", got)
+	}
+
+	out, err = edit.DeleteYAML(input, []string{"service", "port"})
+	if err != nil {
+		t.Fatalf("DeleteYAML overriding key: %v", err)
+	}
+
+	got = nil
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("Unmarshal(%q): %v", out, err)
+	}
+
+	if _, exists := got["service"]["port"]; exists {
+		t.Fatalf(
+			"service.port reappeared from merge after DeleteYAML: %#v\nraw:\n%s",
+			got["service"],
+			out,
+		)
+	}
+
+	if got["service"]["host"] != "localhost" || got["base"]["port"] != 8080 {
+		t.Fatalf("unexpected document after deleting overriding key: %#v", got)
+	}
+}
+
+func TestUpdateYAMLReplacingMergeSourceKeepsInheritedKeys(t *testing.T) {
+	t.Parallel()
+
+	const single = "base: &b\n  host: localhost\n  port: 5432\ndb:\n  <<: *b\n  port: 6000\n"
+
+	db := map[string]any{"host": "localhost", "port": 6000}
+
+	for _, test := range []struct {
+		name  string
+		input string
+		key   string
+		value any
+		want  map[string]any
+	}{
+		{"scalar", single, "base", 42, map[string]any{"base": 42, "db": db}},
+		{"null", single, "base", nil, map[string]any{"base": nil, "db": db}},
+		{
+			"sequence", single, "base",
+			[]int{1},
+			map[string]any{"base": []any{1}, "db": db},
+		},
+		{
+			"sequence merge",
+			"a: &a\n  k: 1\nb: &b\n  k: 2\n  m: 3\nc:\n  <<: [*a, *b]\n",
+			"a", 42,
+			map[string]any{
+				"a": 42,
+				"b": map[string]any{"k": 2, "m": 3},
+				"c": map[string]any{"k": 1, "m": 3},
+			},
+		},
+		{
+			"transitive merge",
+			"a: &a {x: 1}\nb: &b {<<: *a, y: 2}\nc: {<<: *b, z: 3}\n",
+			"a", 42,
+			map[string]any{
+				"a": 42,
+				"b": map[string]any{"x": 1, "y": 2},
+				"c": map[string]any{"x": 1, "y": 2, "z": 3},
+			},
+		},
+		{
+			"anchor inside the replaced mapping",
+			"outer:\n  inner: &i\n    k: 1\nuser:\n  <<: *i\n",
+			"outer", "gone",
+			map[string]any{"outer": "gone", "user": map[string]any{"k": 1}},
+		},
+		{
+			"anchor inside the replacing mapping",
+			"outer: &o\n  inner: &i\n    k: 1\nuser:\n  <<: *i\nwhole:\n  <<: *o\n",
+			"outer",
+			map[string]any{"n": 2},
+			map[string]any{
+				"outer": map[string]any{"n": 2},
+				"user":  map[string]any{"k": 1},
+				"whole": map[string]any{"n": 2},
+			},
+		},
+		{
+			"merge beside the replaced key",
+			"svc:\n  name: x\n  defaults: &d\n    port: 1\n  <<: *d\n",
+			"svc.defaults", 2,
+			map[string]any{"svc": map[string]any{"name": "x", "defaults": 2, "port": 1}},
+		},
+		{
+			"alias within the merge source",
+			"a: &a\n  x: &v 1\n  y: *v\nc:\n  <<: *a\n",
+			"a", 42,
+			map[string]any{"a": 42, "c": map[string]any{"x": 1, "y": 1}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			out, err := edit.UpdateYAML(
+				[]byte(test.input),
+				strings.Split(test.key, "."),
+				test.value,
+			)
+			if err != nil {
+				t.Fatalf("UpdateYAML: %v", err)
+			}
+
+			var got map[string]any
+			if err := yaml.Unmarshal(out, &got); err != nil {
+				t.Fatalf("Unmarshal: %v\noutput:\n%s", err, out)
+			}
+
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("decoded %#v, want %#v\noutput:\n%s", got, test.want, out)
+			}
+		})
+	}
+}
+
+func TestUpdateYAMLAnchorOfReplacedMergeSource(t *testing.T) {
+	t.Parallel()
+
+	out, err := edit.UpdateYAML(
+		[]byte("base: &b\n  host: a\ndb:\n  <<: *b\n"),
+		[]string{"base"},
+		42,
+	)
+	if err != nil {
+		t.Fatalf("UpdateYAML: %v", err)
+	}
+
+	if want := "base: 42\ndb:\n  host: a\n"; string(out) != want {
+		t.Fatalf("unreferenced anchor: got\n%s\nwant\n%s", out, want)
+	}
+
+	out, err = edit.UpdateYAML(
+		[]byte("base: &b\n  host: a\ncopy: *b\ndb:\n  <<: *b\n"),
+		[]string{"base"},
+		42,
+	)
+	if err != nil {
+		t.Fatalf("UpdateYAML with alias: %v", err)
+	}
+
+	if want := "base: &b 42\ncopy: *b\ndb:\n  host: a\n"; string(out) != want {
+		t.Fatalf("referenced anchor: got\n%s\nwant\n%s", out, want)
+	}
+}
+
+func TestUpdateAndDeleteYAMLRefuseUndecodableOutput(t *testing.T) {
+	t.Parallel()
+
+	invalidMerge := []byte("a: 1\nz: 1\nb:\n  <<: 5\n")
+
+	out, err := edit.UpdateYAML(invalidMerge, []string{"a"}, 2)
+	if !errors.Is(err, codec.ErrMalformed) {
+		t.Errorf("UpdateYAML = %q, %v, want ErrMalformed", out, err)
+	}
+
+	out, err = edit.DeleteYAML(invalidMerge, []string{"z"})
+	if !errors.Is(err, codec.ErrMalformed) {
+		t.Errorf("DeleteYAML = %q, %v, want ErrMalformed", out, err)
+	}
+
+	mergeTarget := []byte("base: &b\n  host: a\ndb:\n  <<: *b\n")
+
+	out, err = edit.DeleteYAML(mergeTarget, []string{"base"})
+	if !errors.Is(err, codec.ErrMalformed) {
+		t.Errorf("DeleteYAML of a merge source = %q, %v, want ErrMalformed", out, err)
+	}
+}
+
+func TestUpdateAndDeleteYAMLRejectDuplicateKeys(t *testing.T) {
+	t.Parallel()
+
+	input := []byte("a: 1\na: 2\n")
+
+	if _, err := edit.UpdateYAML(input, []string{"a"}, 99); !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("UpdateYAML on duplicate keys err = %v, want ErrMalformed", err)
+	}
+
+	if _, err := edit.DeleteYAML(input, []string{"a"}); !errors.Is(err, codec.ErrMalformed) {
+		t.Fatalf("DeleteYAML on duplicate keys err = %v, want ErrMalformed", err)
+	}
+}

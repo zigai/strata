@@ -95,6 +95,10 @@ func UpdateYAML(data []byte, parts []string, value any) ([]byte, error) {
 	}
 	collectSequenceOffsets(&doc, bytes.SplitAfter(data, []byte("\n")), offsets)
 
+	if replaced := replacedNode(rootMapping, parts); replaced != nil {
+		detachReplacedMergeSources(rootMapping, replaced, newValNode.Kind)
+	}
+
 	if err := updateMappingNode(rootMapping, parts, newValNode); err != nil {
 		return nil, err
 	}
@@ -171,16 +175,248 @@ func deleteMappingNode(mapping *yaml.Node, parts []string) (bool, error) {
 	}
 
 	matchIdx := findMatchingKeyIndex(mapping, parts[0])
+
+	if len(parts) == 1 {
+		return deleteMappingLeaf(mapping, matchIdx, parts[0]), nil
+	}
+
 	if matchIdx == -1 {
+		return deleteMergedNestedYAMLEntry(mapping, parts)
+	}
+
+	changed, err := deleteNestedYAMLEntry(mapping, matchIdx, parts)
+	if err != nil || !changed {
+		return changed, err
+	}
+
+	if findMatchingKeyIndex(mapping, parts[0]) == -1 {
+		if _, inherited := mergedValue(mapping, parts[0], map[*yaml.Node]bool{}); inherited {
+			deleteMergedKey(mapping, parts[0])
+		}
+	}
+
+	return true, nil
+}
+
+func deleteMappingLeaf(mapping *yaml.Node, matchIdx int, key string) bool {
+	_, inherited := mergedValue(mapping, key, map[*yaml.Node]bool{})
+	if matchIdx == -1 && !inherited {
+		return false
+	}
+
+	if inherited {
+		deleteMergedKey(mapping, key)
+		return true
+	}
+
+	mapping.Content = slices.Delete(mapping.Content, matchIdx, matchIdx+yamlMappingPairLen)
+
+	return true
+}
+
+func deleteMergedNestedYAMLEntry(mapping *yaml.Node, parts []string) (bool, error) {
+	inherited, found := mergedValue(mapping, parts[0], map[*yaml.Node]bool{})
+	if !found || isYAMLNull(inherited) {
 		return false, nil
 	}
 
-	if len(parts) == 1 {
-		mapping.Content = slices.Delete(mapping.Content, matchIdx, matchIdx+yamlMappingPairLen)
+	if inherited.Kind != yaml.MappingNode {
+		return false, fmt.Errorf("%w: %q", ErrPathNotMapping, parts[0])
+	}
+
+	copied := copyAliasedMapping(inherited)
+
+	changed, err := deleteMappingNode(copied, parts[1:])
+	if err != nil || !changed {
+		return changed, err
+	}
+
+	if len(copied.Content) == 0 {
+		deleteMergedKey(mapping, parts[0])
 		return true, nil
 	}
 
-	return deleteNestedYAMLEntry(mapping, matchIdx, parts)
+	mapping.Content = append(mapping.Content, yamlKeyNode(parts[0]), copied)
+
+	return true, nil
+}
+
+func deleteMergedKey(mapping *yaml.Node, key string) {
+	materializeMerge(mapping)
+
+	if idx := findMatchingKeyIndex(mapping, key); idx != -1 {
+		mapping.Content = slices.Delete(mapping.Content, idx, idx+yamlMappingPairLen)
+	}
+}
+
+// materializeMerge returns the length of the inherited prefix of mapping.Content.
+func materializeMerge(mapping *yaml.Node) int {
+	var own []*yaml.Node
+
+	seen := make(map[string]bool)
+
+	for i := 0; i+1 < len(mapping.Content); i += yamlMappingPairLen {
+		k, v := mapping.Content[i], mapping.Content[i+1]
+		if k.ShortTag() == "!!merge" {
+			continue
+		}
+
+		own = append(own, k, v)
+		seen[k.Value] = true
+	}
+
+	merged := make([]*yaml.Node, 0, len(own))
+
+	collectMergedEntries(mapping, seen, map[*yaml.Node]bool{}, &merged)
+	mapping.Content = slices.Concat(merged, own)
+
+	return len(merged)
+}
+
+// replacedNode returns the node an update of parts overwrites in place, or nil.
+// Paths through aliases and merges edit copies and overwrite nothing.
+func replacedNode(mapping *yaml.Node, parts []string) *yaml.Node {
+	idx := findMatchingKeyIndex(mapping, parts[0])
+	if idx == -1 {
+		return nil
+	}
+
+	value := mapping.Content[idx+1]
+
+	switch {
+	case len(parts) == 1:
+		return value
+	case value.Kind == yaml.MappingNode:
+		return replacedNode(value, parts[1:])
+	default:
+		return nil
+	}
+}
+
+// A merge key must name a mapping, so merges of anchors that the replacement
+// discards, or turns into another kind, are expanded first.
+func detachReplacedMergeSources(root *yaml.Node, replaced *yaml.Node, newKind yaml.Kind) {
+	discarded := make(map[*yaml.Node]bool)
+	collectAnchoredNodes(replaced, discarded)
+
+	// A replacing mapping takes over the anchor.
+	if newKind == yaml.MappingNode {
+		delete(discarded, replaced)
+	}
+
+	if len(discarded) == 0 {
+		return
+	}
+
+	referenced := hasAliasOf(root, replaced, replaced)
+	expandMergesOf(root, replaced, discarded)
+
+	if newKind != yaml.MappingNode && referenced && !hasAliasOf(root, replaced, replaced) {
+		replaced.Anchor = ""
+	}
+}
+
+func collectAnchoredNodes(node *yaml.Node, anchored map[*yaml.Node]bool) {
+	if node.Anchor != "" {
+		anchored[node] = true
+	}
+
+	for _, child := range node.Content {
+		collectAnchoredNodes(child, anchored)
+	}
+}
+
+func hasAliasOf(node *yaml.Node, target *yaml.Node, skip *yaml.Node) bool {
+	if node == skip {
+		return false
+	}
+
+	if node.Kind == yaml.AliasNode {
+		return node.Alias == target
+	}
+
+	return slices.ContainsFunc(node.Content, func(child *yaml.Node) bool {
+		return hasAliasOf(child, target, skip)
+	})
+}
+
+func expandMergesOf(node *yaml.Node, skip *yaml.Node, targets map[*yaml.Node]bool) {
+	if node == skip {
+		return
+	}
+
+	inherited := 0
+	if node.Kind == yaml.MappingNode && mergesAny(node, targets) {
+		inherited = materializeMerge(node)
+	}
+
+	for _, child := range node.Content {
+		expandMergesOf(child, skip, targets)
+	}
+
+	// Copied values may still alias a discarded anchor.
+	inlineAliasesOf(node.Content[:inherited], targets)
+}
+
+func mergesAny(mapping *yaml.Node, targets map[*yaml.Node]bool) bool {
+	return slices.ContainsFunc(mergeSources(mapping), func(source *yaml.Node) bool {
+		for source.Kind == yaml.AliasNode && source.Alias != nil {
+			source = source.Alias
+		}
+
+		return targets[source]
+	})
+}
+
+func inlineAliasesOf(nodes []*yaml.Node, targets map[*yaml.Node]bool) {
+	for i, node := range nodes {
+		if node.Kind == yaml.AliasNode && targets[node.Alias] {
+			node = copyAliasedMapping(node.Alias)
+			nodes[i] = node
+		}
+
+		inlineAliasesOf(node.Content, targets)
+	}
+}
+
+func collectMergedEntries(
+	mapping *yaml.Node,
+	seen map[string]bool,
+	active map[*yaml.Node]bool,
+	out *[]*yaml.Node,
+) {
+	for _, source := range mergeSources(mapping) {
+		collectMergeSource(source, seen, active, out)
+	}
+}
+
+func collectMergeSource(
+	source *yaml.Node,
+	seen map[string]bool,
+	active map[*yaml.Node]bool,
+	out *[]*yaml.Node,
+) {
+	for source != nil && source.Kind == yaml.AliasNode {
+		source = source.Alias
+	}
+
+	if source == nil || source.Kind != yaml.MappingNode || active[source] {
+		return
+	}
+
+	active[source] = true
+
+	for i := 0; i+1 < len(source.Content); i += yamlMappingPairLen {
+		k, v := source.Content[i], source.Content[i+1]
+		if k.ShortTag() == "!!merge" || seen[k.Value] {
+			continue
+		}
+
+		seen[k.Value] = true
+		*out = append(*out, copyAliasedMapping(k), copyAliasedMapping(v))
+	}
+
+	collectMergedEntries(source, seen, active, out)
 }
 
 func deleteNestedYAMLEntry(mapping *yaml.Node, matchIdx int, parts []string) (bool, error) {
@@ -265,6 +501,12 @@ func encodeYAMLDocument(doc *yaml.Node, indent int) ([]byte, *yaml.Node, error) 
 
 	var checked yaml.Node
 	if err := yaml.Unmarshal(buf.Bytes(), &checked); err != nil {
+		return nil, nil, fmt.Errorf("%w: updated yaml: %w", codec.ErrMalformed, err)
+	}
+
+	// Parsing into nodes accepts invalid merge targets; decoding rejects them.
+	var decoded any
+	if err := yaml.Unmarshal(buf.Bytes(), &decoded); err != nil {
 		return nil, nil, fmt.Errorf("%w: updated yaml: %w", codec.ErrMalformed, err)
 	}
 
@@ -991,7 +1233,52 @@ func parseSingleYAMLDocument(data []byte) (yaml.Node, error) {
 		return yaml.Node{}, codec.ErrMultipleDocuments
 	}
 
+	if err := checkYAMLDuplicateKeys(&doc); err != nil {
+		return yaml.Node{}, err
+	}
+
 	return doc, nil
+}
+
+func checkYAMLDuplicateKeys(node *yaml.Node) error {
+	if node == nil {
+		return nil
+	}
+
+	if node.Kind == yaml.MappingNode {
+		seen := make(map[string]int, len(node.Content)/yamlMappingPairLen)
+
+		for i := 0; i+1 < len(node.Content); i += yamlMappingPairLen {
+			key := node.Content[i]
+			for key.Kind == yaml.AliasNode && key.Alias != nil {
+				key = key.Alias
+			}
+
+			if key.Kind != yaml.ScalarNode || key.ShortTag() == "!!merge" {
+				continue
+			}
+
+			if prevLine, dup := seen[key.Value]; dup {
+				return fmt.Errorf(
+					"%w: duplicate key %q at line %d (already defined at line %d)",
+					codec.ErrMalformed,
+					key.Value,
+					key.Line,
+					prevLine,
+				)
+			}
+
+			seen[key.Value] = key.Line
+		}
+	}
+
+	for _, child := range node.Content {
+		if err := checkYAMLDuplicateKeys(child); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func updateMappingNode(mapping *yaml.Node, parts []string, newVal *yaml.Node) error {
@@ -1006,11 +1293,13 @@ func updateMappingNode(mapping *yaml.Node, parts []string, newVal *yaml.Node) er
 		return updateExistingEntry(mapping, matchIdx, parts, newVal)
 	}
 
-	kNode := &yaml.Node{
-		Kind:  yaml.ScalarNode,
-		Tag:   "!!str",
-		Value: currentKey,
+	// yaml.v3 rejects a mapping holding both a merge key and a literal "<<" key,
+	// so expand merges first before adding the literal key.
+	if currentKey == "<<" && len(mergeSources(mapping)) > 0 {
+		materializeMerge(mapping)
 	}
+
+	kNode := yamlKeyNode(currentKey)
 
 	if isLeaf {
 		mapping.Content = append(mapping.Content, kNode, newVal)
@@ -1179,8 +1468,25 @@ func dropAnchors(node *yaml.Node) {
 	}
 }
 
+func yamlKeyNode(key string) *yaml.Node {
+	node := &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Tag:   "!!str",
+		Value: key,
+	}
+	if key == "<<" {
+		node.Style = yaml.DoubleQuotedStyle
+	}
+
+	return node
+}
+
 func findMatchingKeyIndex(mapping *yaml.Node, key string) int {
 	for i := 0; i < len(mapping.Content)-1; i += 2 {
+		if mapping.Content[i].ShortTag() == "!!merge" {
+			continue
+		}
+
 		if mapping.Content[i].Value == key {
 			return i
 		}
