@@ -1408,3 +1408,20 @@ func TestWithStdinOsStdinIsNotCached(t *testing.T) {
 		t.Fatalf("ports = (%d, %d), want (1111, 2222)", first.Port, second.Port)
 	}
 }
+
+func TestWithStdinWithoutDashPathReturnsError(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Port int `toml:"port"`
+	}
+
+	_, err := strata.Load[config](
+		strata.WithStdin(strings.NewReader("port = 8080\n")),
+		strata.WithFormats("toml"),
+		strata.WithoutFileDiscovery(),
+	)
+	if !errors.Is(err, strata.ErrStdinWithoutPath) {
+		t.Fatalf("Load error = %v, want ErrStdinWithoutPath", err)
+	}
+}

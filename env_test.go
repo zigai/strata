@@ -592,3 +592,38 @@ func TestEnvLeavesANilUnexportedEmbeddedPointerUnbound(t *testing.T) {
 		t.Fatalf("Where(area) = %+v, want no env origin for unbound nil pointer", origin)
 	}
 }
+
+func TestWithEnvLookupUsesInjectedLookup(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Host string `strata:"host"`
+		Port int    `strata:"port"`
+	}
+
+	envMap := map[string]string{
+		"APP_HOST": "10.0.0.5",
+		"APP_PORT": "9090",
+	}
+
+	cfg, meta, err := strata.LoadWithMetadata[config](
+		strata.WithEnvPrefix("APP"),
+		strata.WithEnvLookup(func(key string) (string, bool) {
+			val, ok := envMap[key]
+			return val, ok
+		}),
+		strata.WithoutFileDiscovery(),
+	)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.Host != "10.0.0.5" || cfg.Port != 9090 {
+		t.Fatalf("got = %+v, want {Host:10.0.0.5 Port:9090}", cfg)
+	}
+
+	origin, ok := meta.Where("host")
+	if !ok || origin.Source != strata.SourceEnv || origin.Path != "APP_HOST" {
+		t.Fatalf("Where(host) = %+v, %t", origin, ok)
+	}
+}

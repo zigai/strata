@@ -27,6 +27,7 @@ type Option func(*loadOptions)
 type loadOptions struct {
 	appName              string
 	envPrefix            string
+	envLookup            func(string) (string, bool)
 	explicitPath         string
 	optionalPath         bool
 	stdinReader          io.Reader
@@ -179,10 +180,19 @@ func WithContribution[T any](fn func(target *T, rec *Recorder) error) Option {
 
 // WithStdin supplies the reader used by WithPath("-").
 //
-// The process standard input is used when this is unset.
+// The process standard input is used when this is unset. Supplying WithStdin
+// without WithPath("-") returns [ErrStdinWithoutPath].
 func WithStdin(r io.Reader) Option {
 	return func(opts *loadOptions) {
 		opts.stdinReader = r
+	}
+}
+
+// WithEnvLookup replaces [os.LookupEnv] for environment variable binding during
+// loading. Passing nil restores the default [os.LookupEnv].
+func WithEnvLookup(fn func(string) (string, bool)) Option {
+	return func(opts *loadOptions) {
+		opts.envLookup = fn
 	}
 }
 
@@ -429,6 +439,7 @@ func defaultLoadOptions() *loadOptions {
 	return &loadOptions{
 		appName:              "",
 		envPrefix:            "",
+		envLookup:            nil,
 		explicitPath:         "",
 		optionalPath:         false,
 		stdinReader:          nil,

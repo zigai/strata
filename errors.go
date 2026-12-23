@@ -52,6 +52,10 @@ var (
 	// or the explicit path is standard input ("-").
 	ErrNoEditPath = errors.New("no configuration file is selected for editing")
 
+	// ErrStdinWithoutPath is returned when [WithStdin] is supplied without
+	// selecting standard input via [WithPath]("-").
+	ErrStdinWithoutPath = errors.New(`WithStdin requires WithPath("-")`)
+
 	// ErrInvalidEnvValue is returned when a bound environment variable cannot be
 	// decoded into its field. It covers a value too wide for the field's type,
 	// and a field type that cannot be bound from the environment at all.

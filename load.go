@@ -96,7 +96,7 @@ func loadInto[T any](target *T, opts []Option, returnMeta bool) (*Metadata, erro
 		}
 	}
 
-	if err := applyEnv(target, options.envPrefix, meta); err != nil {
+	if err := applyEnv(target, options.envPrefix, options.envLookup, meta); err != nil {
 		return nil, err
 	}
 
@@ -138,7 +138,12 @@ func applyContributions(target any, contributions []contributionFunc, meta *Meta
 	return nil
 }
 
-func applyEnv(target any, prefix string, meta *Metadata) error {
+func applyEnv(
+	target any,
+	prefix string,
+	lookup func(string) (string, bool),
+	meta *Metadata,
+) error {
 	var onBind func(key jsontext.Pointer, envVar, rawVal string, isSecret bool)
 	if meta != nil {
 		onBind = func(key jsontext.Pointer, envVar, rawVal string, isSecret bool) {
@@ -155,7 +160,7 @@ func applyEnv(target any, prefix string, meta *Metadata) error {
 
 	if err := env.Apply(target, env.Options{
 		Prefix: prefix,
-		Lookup: os.LookupEnv,
+		Lookup: lookup,
 		OnBind: onBind,
 	}); err != nil {
 		return fmt.Errorf("bind environment variables: %w", err)
@@ -415,6 +420,10 @@ func loadOptionsFor(typ reflect.Type, opts []Option) (*loadOptions, error) {
 }
 
 func prepareLoadOptions(opts *loadOptions) error {
+	if opts.stdinReader != nil && opts.explicitPath != "-" {
+		return ErrStdinWithoutPath
+	}
+
 	readsFiles := opts.explicitPath != "" || (opts.appName != "" && !opts.withoutFileDiscovery)
 	if !readsFiles && len(opts.formatAliases) == 0 && len(opts.formats) == 0 {
 		return nil
